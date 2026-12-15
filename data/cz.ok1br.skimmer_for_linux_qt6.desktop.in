@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Skimmer for Linux (Qt 6)
+Comment=Multi-channel CW/RTTY skimmer and spot feeder
+Exec=@bindir@/skimmer-for-linux-qt6
+Icon=cz.ok1br.skimmer_for_linux
+Terminal=false
+Categories=Utility;HamRadio;
+StartupNotify=true
+StartupWMClass=cz.ok1br.skimmer_for_linux_qt6

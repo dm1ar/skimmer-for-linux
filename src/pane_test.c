@@ -92,6 +92,22 @@ static void run_pane_log_units(void) {
             skim_pane_log_over_len(pl) == 3 &&
             g_str_has_suffix(skim_pane_log_text(pl), "NEW"));
 
+  skim_pane_log_clear(pl);
+  check("clear removes both history and the current draft", skim_pane_log_len(pl) == 0);
+  op(pl, SKIM_PANE_OP_SET, 0, "NE", 2);
+  check("a shorter revision does not restore cleared text", skim_pane_log_len(pl) == 0);
+  SkimPaneOp resumed = { SKIM_PANE_OP_SET, 0, 4, "NEW OK", NULL };
+  const gsize hidden = skim_pane_log_apply(pl, &resumed);
+  check("a growing draft exposes only text after clear",
+        hidden == 3 && strcmp(skim_pane_log_text(pl), " OK") == 0 &&
+            skim_pane_log_final_len(pl) == 1);
+  op(pl, SKIM_PANE_OP_CLOSE, 0, "NEW OK1BR", 9);
+  check("closing an over does not restore its cleared prefix",
+        strcmp(skim_pane_log_text(pl), " OK1BR") == 0);
+  op(pl, SKIM_PANE_OP_OPEN, 0, "CQ", 2);
+  check("the next over starts without any hidden prefix",
+        strcmp(skim_pane_log_text(pl), " OK1BRCQ") == 0);
+
   skim_pane_log_free(pl);
 }
 

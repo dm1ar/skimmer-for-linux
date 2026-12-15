@@ -49,7 +49,8 @@ typedef struct {
                                * host[:port]; NULL/"" = the default order —
                                * sdr-for-linux's socket, then 127.0.0.1:40001
                                * (tci_client.h)                              */
-  guint       iq_rate;        /* 48/96/192/384 kHz; 0 = keep device rate     */
+  guint       iq_rate;        /* 24/48/96/192/384 kHz; 0 = keep device rate  */
+  guint       receiver;       /* TCI receiver index (default 0)              */
   SkimPipelineMode mode;      /* decoded mode (default CW)                   */
   SkimCwEngine cw_engine;     /* CW engine (default v2; see SkimCwEngine)    */
   double      chan_bw_hz;     /* channel spacing (default 125 Hz CW,

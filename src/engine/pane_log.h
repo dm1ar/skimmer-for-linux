@@ -40,8 +40,13 @@ gsize skim_pane_log_final_len(const SkimPaneLog *pl);
  * inserted just before it. */
 void skim_pane_log_append(SkimPaneLog *pl, const char *text);
 
-/* Apply one op (APPEND routes to skim_pane_log_append). */
-void skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op);
+/* Apply one op. Returns the bytes of op->text hidden by a preceding clear,
+ * so a widget mirroring the op can skip the same prefix. */
+gsize skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op);
+
+/* Clear the displayed text, including the prefix already seen in an open
+ * over. Later revisions of that over can still append new text. */
+void skim_pane_log_clear(SkimPaneLog *pl);
 
 /* Drop bytes from the head (history cap); clamps into an open over region
  * only when it must. */

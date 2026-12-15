@@ -6,7 +6,7 @@
  *              the default order (sdr-for-linux's socket at
  *              $XDG_RUNTIME_DIR/sdr-for-linux/tci.sock, then 127.0.0.1:40001)
  *     port     TCP port for a bare host (default 40001; ignored otherwise)
- *     rate     IQ rate in Hz or kHz: 48/96/192/384[000] (default 192000)
+ *     rate     IQ rate in Hz or kHz: 24/48/96/192/384[000] (default 192000)
  *     seconds  capture length (default 10)
  *     dump     optional: append raw IQ (float32 interleaved, true
  *              orientation as received) to this file; a <dump>.meta text

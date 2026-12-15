@@ -70,6 +70,7 @@ struct _SkimTciClient {
   struct lws_context *ctx;
   struct lws         *wsi;    /* LWS thread only (except on_writable kick)   */
   GThread            *thread;
+  guint               receiver;  /* configured before starting */
 
   GMutex lock;                /* guards everything below                     */
   GCond  cond;
@@ -77,16 +78,16 @@ struct _SkimTciClient {
   gboolean ready;             /* server finished its init block (ready;)     */
   gboolean failed;            /* connection error                            */
   GQueue   out;               /* outgoing text commands (char*)              */
-  double   center_hz;         /* dds:0,<hz>                                  */
-  double   vfo_hz;            /* vfo:0,0,<hz> — the tuned frequency          */
-  gboolean trx;               /* trx:0,<bool> — the radio's REAL keyed state */
-  gboolean tune;              /* tune:0,<bool>                               */
+  double   center_hz;         /* dds:<rx>,<hz>                                  */
+  double   vfo_hz;            /* vfo:<rx>,0,<hz> — the tuned frequency          */
+  gboolean trx;               /* trx:<rx>,<bool> — the radio's REAL keyed state */
+  gboolean tune;              /* tune:<rx>,<bool>                               */
   guint    iq_rate;           /* iq_samplerate announced/echoed              */
   char     device[64];
   char     protocol[64];
 
   guint    iq_req_rate;       /* iq_samplerate we asked for (0 = none)       */
-  gint64   iq_start_us;       /* when iq_start:0 was queued (0 = not yet)    */
+  gint64   iq_start_us;       /* when iq_start was queued (0 = not yet)    */
 
   /* LWS thread only — no lock needed (lws_service runs the callbacks on the
    * service thread, and so does the no-IQ watchdog). */
@@ -102,11 +103,12 @@ struct _SkimTciClient {
   gint64      gap_log_us;     /* last counter-gap line (rate limit)          */
   guint       gaps_unlogged;  /* gaps since that line                        */
   guint       blocks;         /* IQ blocks delivered this session            */
+  gint64      last_iq_us;      /* arrival of the last usable IQ block        */
+  gboolean    aether_sdr;     /* the server can keep TCI up without a radio */
+  gboolean    iq_watch_started, iq_retrying;
   gboolean    warned_fmt, warned_rx, warned_short, warned_pad, warned_bogus,
               warned_noiq, warned_rate, warned_count;
-  lws_sorted_usec_list_t noiq_sul; /* wakes the service loop 3 s after iq_start
-                                    * left — lws_service() sleeps until an event,
-                                    * so a polling check alone came ~5 s late */
+  lws_sorted_usec_list_t noiq_sul; /* wakes the service loop even if IQ stops */
 
   volatile gint run;          /* service loop keeps going while 1            */
   gboolean      started;      /* start() succeeded (iq_start sent)           */
@@ -184,6 +186,14 @@ static void cli_queue(SkimTciClient *c, char *msg /* takes ownership */) {
 
 /* ---- incoming text ---------------------------------------------------------- */
 
+static gboolean index_matches(const char *arg, const char *separator, guint index) {
+  char *end;
+  const gint64 value = g_ascii_strtoll(arg, &end, 10);
+  if (end == arg) { return FALSE; }
+  while (end < separator && g_ascii_isspace(*end)) { end++; }
+  return end == separator && value == index;
+}
+
 /* One complete command "name:args" (no ';'). Updates handshake state. */
 static void handle_command(SkimTciClient *c, char *cmd) {
   char *args = strchr(cmd, ':');
@@ -201,6 +211,7 @@ static void handle_command(SkimTciClient *c, char *cmd) {
 
   g_mutex_lock(&c->lock);
   if (strcmp(cmd, "ready") == 0) {
+    c->aether_sdr = g_ascii_strcasecmp(c->device, "AetherSDR") == 0;
     c->ready = TRUE;
     g_cond_broadcast(&c->cond);
   } else if (strcmp(cmd, "protocol") == 0 && args) {
@@ -208,17 +219,17 @@ static void handle_command(SkimTciClient *c, char *cmd) {
   } else if (strcmp(cmd, "device") == 0 && args) {
     g_strlcpy(c->device, args, sizeof(c->device));
   } else if (strcmp(cmd, "dds") == 0 && args) {
-    /* dds:<rx>,<hz> — only receiver 0 feeds our IQ stream. */
+    /* dds:<rx>,<hz> — only the selected receiver feeds our IQ stream. */
     char *comma = strchr(args, ',');
-    if (comma && strtol(args, NULL, 10) == 0) {
+    if (comma && index_matches(args, comma, c->receiver)) {
       double hz = g_ascii_strtod(comma + 1, NULL);
       if (hz > 0) { c->center_hz = hz; }
     }
   } else if (strcmp(cmd, "vfo") == 0 && args) {
-    /* vfo:<rx>,<ch>,<hz> — the tuned frequency; we track rx 0 channel A. */
+    /* vfo:<rx>,<ch>,<hz> — the tuned frequency; we track the selected receiver’s channel A. */
     char *c1 = strchr(args, ',');
     char *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
-    if (c2 && strtol(args, NULL, 10) == 0 && strtol(c1 + 1, NULL, 10) == 0) {
+    if (c2 && index_matches(args, c1, c->receiver) && index_matches(c1 + 1, c2, 0)) {
       double hz = g_ascii_strtod(c2 + 1, NULL);
       if (hz > 0 && hz != c->vfo_hz) {
         c->vfo_hz = hz;
@@ -257,12 +268,12 @@ static void handle_command(SkimTciClient *c, char *cmd) {
       layout_log = TRUE;
     }
   } else if ((strcmp(cmd, "trx") == 0 || strcmp(cmd, "tune") == 0) && args) {
-    /* trx:<rx>,<bool> / tune:<rx>,<bool> — rx 0. sdr-for-linux ≥ cc470af
+    /* trx:<rx>,<bool> / tune:<rx>,<bool> for the selected receiver. sdr-for-linux ≥ cc470af
      * reports the REAL keyed state (CW/RTTY text keying included); tune is
      * OR-ed in for servers where a tune carrier does not raise trx. The
      * combined value drives the pipeline's TX hold (TX hold). */
     char *comma = strchr(args, ',');
-    if (comma && strtol(args, NULL, 10) == 0) {
+    if (comma && index_matches(args, comma, c->receiver)) {
       const gboolean v = g_ascii_strncasecmp(comma + 1, "true", 4) == 0;
       const gboolean was = c->trx || c->tune;
       if (cmd[1] == 'r') { c->trx = v; } else { c->tune = v; }
@@ -377,13 +388,14 @@ static void handle_block(SkimTciClient *c) {
     }
     return;
   }
-  if (h[0] != 0) {
-    /* We asked for iq_start:0 only; a server may push other receivers too
-     * (Thetis AlwaysStreamIQ, a two-receiver SunSDR). RX1 samples through
-     * the RX0 channelizer = two bands in one waterfall (SKM-7). */
+  if (h[0] != c->receiver) {
+    /* We asked for one receiver only; a server may push other receivers too
+     * (Thetis AlwaysStreamIQ, a two-receiver SunSDR). Another receiver’s samples through
+     * this channelizer = two bands in one waterfall (SKM-7). */
     if (!c->warned_rx) {
       c->warned_rx = TRUE;
-      g_message("tci: Stream blocks for receiver %u ignored (we stream receiver 0)", h[0]);
+      g_message("tci: Stream blocks for receiver %u ignored (we stream receiver %u)",
+                h[0], c->receiver);
     }
     return;
   }
@@ -443,6 +455,11 @@ static void handle_block(SkimTciClient *c) {
     g_message("tci: binary message carries %" G_GSIZE_FORMAT " bytes past the Stream "
               "block (%u samples) — trailing bytes ignored", len - need, samples);
   }
+  if (c->aether_sdr) { c->last_iq_us = g_get_monotonic_time(); }
+  if (c->iq_retrying) {
+    c->iq_retrying = FALSE;
+    g_message("tci: AetherSDR IQ resumed");
+  }
   if (c->blocks++ == 0) {
     /* The line a remote tester's log needs (gh#2 question 1). */
     g_message("tci: IQ stream up — receiver %u, %u Hz, float32, %u channels, "
@@ -481,10 +498,11 @@ static void handle_block(SkimTciClient *c) {
   c->iq_cb(iq, nframes, (double)h[1], center, gap, c->iq_cb_data);
 }
 
-/* No IQ within a few seconds of iq_start:0 — the "connected, no output"
+/* No IQ within a few seconds of iq_start — the "connected, no output"
  * picture a remote tester sees (gh#2). One warning that names what the
  * server said, so the log carries the diagnosis. LWS/service thread. */
 #define NO_IQ_WARN_US (3 * G_TIME_SPAN_SECOND)
+#define IQ_RETRY_US   (5 * G_TIME_SPAN_SECOND)
 static void check_no_iq(SkimTciClient *c) {
   if (c->warned_noiq || c->blocks) { return; }
   g_mutex_lock(&c->lock);
@@ -494,16 +512,38 @@ static void check_no_iq(SkimTciClient *c) {
   /* -1 ms slack: the sul fires at exactly +3 s of the write, a hair after t0 */
   if (!t0 || g_get_monotonic_time() - t0 < NO_IQ_WARN_US - 1000) { return; }
   c->warned_noiq = TRUE;
-  g_warning("tci: no IQ block %d s after iq_start:0 — server announced "
+  g_warning("tci: no IQ block %d s after iq_start:%u — server announced "
             "iq_samplerate:%u (asked for %u); check the server's IQ / receiver "
             "settings (device bandwidth ≥ the IQ rate?)",
-            (int)(NO_IQ_WARN_US / G_TIME_SPAN_SECOND), rate, req);
+            (int)(NO_IQ_WARN_US / G_TIME_SPAN_SECOND), c->receiver, rate, req);
 }
 
-/* lws scheduler callback (service thread): the 3 s mark after iq_start:0. */
+/* AetherSDR can refuse iq_start during a radio reconnect while keeping
+ * the WebSocket open. Refresh just the IQ subscription when data goes
+ * quiet. Repeating iq_start is safe there: subscriptions are a set. */
 static void noiq_sul_cb(lws_sorted_usec_list_t *sul) {
   SkimTciClient *c = lws_container_of(sul, SkimTciClient, noiq_sul);
   check_no_iq(c);
+  if (!c->aether_sdr) { return; }
+
+  const gint64 now = g_get_monotonic_time();
+  const gint64 remaining = c->last_iq_us + NO_IQ_WARN_US - now;
+  g_mutex_lock(&c->lock);
+  const gboolean watching = c->up && c->iq_start_us != 0;
+  const gboolean retry = watching && remaining <= 0 && !c->trx && !c->tune;
+  if (retry) { g_queue_push_tail(&c->out, g_strdup_printf("iq_start:%u;", c->receiver)); }
+  g_mutex_unlock(&c->lock);
+  if (!watching) { return; }
+
+  if (retry) {
+    lws_callback_on_writable(c->wsi);
+    if (!c->iq_retrying) {
+      c->iq_retrying = TRUE;
+      g_message("tci: waiting for AetherSDR IQ, retrying receiver %u", c->receiver);
+    }
+  }
+  lws_sul_schedule(c->ctx, 0, sul, noiq_sul_cb,
+                   (lws_usec_t)(remaining <= 0 ? IQ_RETRY_US : remaining));
 }
 
 /* ---- LWS plumbing ------------------------------------------------------------ */
@@ -548,8 +588,9 @@ static int client_cb(struct lws *wsi, enum lws_callback_reasons reason,
       unsigned char *buf = g_malloc(LWS_PRE + n);
       memcpy(buf + LWS_PRE, msg, n);
       lws_write(wsi, buf + LWS_PRE, n, LWS_WRITE_TEXT);
-      if (g_str_has_prefix(msg, "iq_start:")) {
+      if (!c->iq_watch_started && g_str_has_prefix(msg, "iq_start:")) {
         /* the no-IQ watchdog's alarm — on the service thread, as lws wants */
+        c->iq_watch_started = TRUE;
         lws_sul_schedule(lws_get_context(wsi), 0, &c->noiq_sul, noiq_sul_cb,
                          (lws_usec_t)NO_IQ_WARN_US);
       }
@@ -568,6 +609,7 @@ static int client_cb(struct lws *wsi, enum lws_callback_reasons reason,
     return -1;
 
   case LWS_CALLBACK_CLIENT_CLOSED:
+    lws_sul_cancel(&c->noiq_sul);
     g_mutex_lock(&c->lock);
     c->up  = FALSE;
     c->wsi = NULL;
@@ -598,7 +640,6 @@ static gpointer service_thread(gpointer data) {
     g_mutex_unlock(&c->lock);
     if (pending && wsi) { lws_callback_on_writable(wsi); }
     lws_service(c->ctx, 0);
-    check_no_iq(c);
     g_usleep(1000);
   }
   return NULL;
@@ -712,6 +753,8 @@ static void teardown(SkimTciClient *c) {
   c->gap_log_us = 0;
   c->gaps_unlogged = 0;
   c->blocks = 0;
+  c->last_iq_us = 0;
+  c->aether_sdr = c->iq_watch_started = c->iq_retrying = FALSE;
   c->warned_fmt = c->warned_rx = c->warned_short = c->warned_pad =
       c->warned_bogus = c->warned_noiq = c->warned_rate = c->warned_count = FALSE;
   g_clear_pointer(&c->dial, g_free);
@@ -792,15 +835,31 @@ static gboolean try_endpoint(SkimTciClient *c, const SkimTciEndpoint *ep,
   return FALSE;
 }
 
+void skim_tci_client_set_receiver(SkimTciClient *c, guint receiver) {
+  g_return_if_fail(c != NULL && !c->thread && receiver < SKIM_TCI_RECEIVER_COUNT);
+  c->receiver = receiver;
+}
+
+int skim_tci_receiver_override(void) {
+  const char *value = g_getenv("SKIM_TCI_RECEIVER");
+  guint64 receiver;
+  return value && g_ascii_string_to_unsigned(value, 10, 0, SKIM_TCI_RECEIVER_COUNT - 1,
+                                             &receiver, NULL) ? (int)receiver : -1;
+}
+
+gboolean skim_tci_iq_rate_supported(guint rate) {
+  return rate == 0 || rate == 24000 || rate == 48000 || rate == 96000 ||
+         rate == 192000 || rate == 384000;
+}
+
 gboolean skim_tci_client_start(SkimTciClient *c, guint iq_samplerate, GError **error) {
   if (c->thread) {
     g_set_error(error, SKIM_TCI_ERROR, 1, "TCI client already started");
     return FALSE;
   }
-  if (iq_samplerate != 0 && iq_samplerate != 48000 && iq_samplerate != 96000 &&
-      iq_samplerate != 192000 && iq_samplerate != 384000) {
+  if (!skim_tci_iq_rate_supported(iq_samplerate)) {
     g_set_error(error, SKIM_TCI_ERROR, 2,
-                "invalid iq_samplerate %u (48/96/192/384 kHz)", iq_samplerate);
+                "invalid iq_samplerate %u (24/48/96/192/384 kHz)", iq_samplerate);
     return FALSE;
   }
   if (c->order->len == 0) {
@@ -860,7 +919,7 @@ gboolean skim_tci_client_start(SkimTciClient *c, guint iq_samplerate, GError **e
   if (iq_samplerate) {
     cli_queue(c, g_strdup_printf("iq_samplerate:%u;", iq_samplerate));
   }
-  cli_queue(c, g_strdup("iq_start:0;"));
+  cli_queue(c, g_strdup_printf("iq_start:%u;", c->receiver));
   cli_queue(c, g_strdup("iq_stamp:2;"));
   c->started = TRUE;
   return TRUE;
@@ -870,7 +929,11 @@ void skim_tci_client_stop(SkimTciClient *c) {
   if (!c->thread)
     return;
   if (c->started) {
-    cli_queue(c, g_strdup("iq_stop:0;"));
+    g_mutex_lock(&c->lock);
+    c->iq_start_us = 0;
+    g_queue_push_tail(&c->out, g_strdup_printf("iq_stop:%u;", c->receiver));
+    g_mutex_unlock(&c->lock);
+    lws_cancel_service(c->ctx);
     /* Give the service loop a moment to flush the polite goodbye. */
     for (int ms = 0; ms < STOP_FLUSH_MS; ms++) {
       g_mutex_lock(&c->lock);
@@ -919,7 +982,7 @@ void skim_tci_client_spot_delete(SkimTciClient *c, const char *call) {
 void skim_tci_client_tune(SkimTciClient *c, double freq_hz) {
   if (!c->thread || freq_hz <= 0)
     return;
-  cli_queue(c, g_strdup_printf("vfo:0,0,%lld;", (long long)(freq_hz + 0.5)));
+  cli_queue(c, g_strdup_printf("vfo:%u,0,%lld;", c->receiver, (long long)(freq_hz + 0.5)));
 }
 
 void skim_tci_client_spot_clicked(SkimTciClient *c, const char *call,

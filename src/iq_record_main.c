@@ -5,7 +5,7 @@
  *   skimmer-iq-record [-s server] [-r rate] [-t seconds] <out.cf32>
  *     -s server   unix:/path, ws://host[:port] or host[:port]; default = the
  *                 default order (sdr-for-linux's socket, then 127.0.0.1:40001)
- *     -r rate     48/96/192/384[000]; default 0 = do NOT send iq_samplerate,
+ *     -r rate     24/48/96/192/384[000]; default 0 = do NOT send iq_samplerate,
  *                 take the rate the server serves (the running skimmer set
  *                 it) — recording beside the app changes nothing on the radio
  *     -t seconds  stop after this long; default: until SIGINT/SIGTERM
@@ -212,7 +212,7 @@ int main(int argc, char **argv) {
     { "server", 's', 0, G_OPTION_ARG_STRING, &server,
       "TCI server (unix:/path, ws://host[:port], host[:port]); default order", "S" },
     { "rate", 'r', 0, G_OPTION_ARG_INT, &rate,
-      "IQ rate 48/96/192/384[000]; default: keep the served rate", "HZ" },
+      "IQ rate 24/48/96/192/384[000]; default: keep the served rate", "HZ" },
     { "time", 't', 0, G_OPTION_ARG_INT, &secs,
       "stop after this many seconds; default: until SIGINT/SIGTERM", "S" },
     G_OPTION_ENTRY_NULL

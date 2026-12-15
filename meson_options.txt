@@ -1,0 +1,2 @@
+option('qt_frontend', type : 'feature', value : 'auto',
+       description : 'Build the Qt 6 comparison frontend alongside GTK')

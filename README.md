@@ -64,7 +64,7 @@ the RBN network.
   a supported target.
 - Linux with GTK4, libadwaita, GLib/GIO, libwebsockets, libcurl ≥ 7.85 and
   FFTW (single and double precision).
-- To build: `meson` and `ninja`.
+- To build: a C23-capable compiler, `meson` and `ninja`.
 - Optional, for the DeepCW engine only: an ONNX Runtime shared library. It is
   opened at run time, never linked, so the app runs without it.
 
@@ -103,6 +103,15 @@ meson install -C builddir
 
 `skimmer-for-linux --version` prints the version and exits.
 
+### Compare the GTK and Qt 6 frontends
+
+With a C++20 compiler and Qt 6 Widgets and Network development packages installed,
+Meson also builds `skimmer-for-linux-qt6`. Use `-Dqt_frontend=enabled` to require
+it at configure time. Both frontends use the same C23 engine and can connect to
+the same TCI server. The first Qt launch copies the GTK settings and dictionary
+into `~/.config/skimmer-for-linux-qt6/`, where it saves its own changes. If you
+enable both telnet spot feeds, assign them different listening ports.
+
 ## Connecting to the radio
 
 Start the TCI server first, then the skimmer; the connection is automatic.
@@ -116,11 +125,49 @@ sample rate is radio state: the server announces it and the skimmer follows,
 so a segment is as wide as the radio's IQ stream (48, 96, 192 or 384 kHz with
 `sdr-for-linux`).
 
+Skimmer requests 192 kHz by default. To request a different rate, set
+`iq_rate` in the `[tci]` section of `~/.config/skimmer-for-linux/settings.ini`.
+The value is in Hz. For example, `iq_rate=24000` requests a 24 kHz stream from
+AetherSDR. Use `iq_rate=0` to keep the rate already set on the server.
+
+**Preferences → Radio → Receiver** selects RX 0 through RX 3 in either
+the GTK or Qt 6 build. RX 0 is the default. Changing receiver reconnects
+Skimmer to that TCI receiver. In AetherSDR, give each receiver you want to
+monitor its own slice and panadapter. See [AetherSDR’s TCI documentation](https://docs.aethersdr.com/tci-server).
+
+For four simultaneous receivers, run one window per receiver. From the
+directory containing the local launchers, run this in fish:
+
+```fish
+for rx in 0 1 2 3
+    env SKIM_TCI_RECEIVER=$rx ./skimmer-for-linux-qt6 &
+end
+```
+
+Use `./skimmer-for-linux` for the GTK windows. The environment variable
+pins that window's receiver and overrides the saved preference.
+
 No radio at hand? `SKIM_IQ_FILE=<capture.cf32>` replays a recorded IQ file
 through the whole pipeline at real-time pace, looping, and draws it in the
 window.
 
 ## Using the window
+
+### FLEX-8000 controls in the GTK window
+
+The waterfall shows full frequencies in kHz. At 96 or 192 kHz it opens
+across the entire IQ stream. Use **+** and **−** to zoom in and out.
+The **Fit** button shows the current span. Click it or double-click the
+waterfall to restore the full view. Zooming keeps the decoder on the full
+IQ stream.
+
+Click a callsign in **CW decodes by callsign** on the right to center the
+waterfall and preview its live text on the left. The radio stays tuned to
+its current frequency. Click another callsign to switch previews. Click the
+same callsign again or **Back** to return to the tuned pane and previous
+waterfall center.
+
+### Waterfall and tuning
 
 **Waterfall** — frequency runs vertically, time flows sideways, the kHz scale
 sits between the picture and the callsign column, and a marker shows where the
@@ -131,8 +178,8 @@ radio is tuned. Retuning the radio moves the marker, not the window.
 | Wheel over the waterfall | Pan up and down the band |
 | Ctrl + wheel | Zoom in and out around the pointer — the signal under it stays put |
 | Drag the kHz scale strip | Pan |
-| Click a callsign in the column | Tune the radio to that station, fix the decode pane on it, pre-fill the logbook |
-| Click a callsign in the decode pane | The same |
+| Click a callsign in the waterfall column | Tune the radio to that station, fix the decode pane on it, pre-fill the logbook |
+| Click a callsign in the tuned text pane | The same |
 | Hover a callsign in the column | Tooltip: frequency, speed, SNR, how often heard, age |
 
 A station calling CQ carries a `CQ ` prefix in the column. A call the logbook

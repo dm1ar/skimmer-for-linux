@@ -99,7 +99,7 @@ static SkimRow *skim_row_new(const SkimStation *st) {
 
 /* --- app state -------------------------------------------------------------------- */
 
-enum { VIEW_NONE = 0, VIEW_WF = 1 };   /* the station list view is gone   */
+enum { VIEW_NONE = 0, VIEW_WF = 1 };   /* waterfall visibility            */
 
 /* Spectrum rows are display-only: bound what a stalled UI can pile up (a
  * 16 KB row 94× a second is 1.5 MB/s of pending memory otherwise). */
@@ -115,6 +115,8 @@ typedef struct {
                                   * 127.0.0.1:40001 (gh#39). The server
                                   * decides its TCP port; 40001 is the usual
                                   * one, ExpertSDR3 shows its own          */
+  guint           iq_rate;       /* [tci] iq_rate in Hz                     */
+  guint           receiver, starting_receiver;
   char           *probe_cands[2];/* the scanner's knock list, engine order   */
   guint           probe_n, probe_i;
   gboolean        cq_only;       /* spot only CALLING stations (persisted)    */
@@ -156,6 +158,9 @@ typedef struct {
   gboolean        scp_auto;      /* persisted [scp] auto_update, default on   */
   char            scp_note[256]; /* the last check's outcome, for About       */
   int             decode_font;   /* decode pane font size, pt (persisted)     */
+  int             band_decode_font;
+  guint           band_decode_tick_id;
+  GHashTable     *band_decode_items; /* currently bound GtkListItems        */
   GtkCssProvider *css;           /* carries the decode pane font rule         */
   gboolean        probing;       /* port probe / handshake in flight          */
   gboolean        closing;       /* close-request seen — the ONE sentinel every
@@ -186,16 +191,21 @@ typedef struct {
                                   * (CQ / DE / 5NN / TU…); [NONE] stays NULL  */
   gboolean        kw_colours;    /* persisted [ui] keyword_colours, default
                                   * on                                       */
+  GtkStack       *left_stack;
+  GtkLabel       *preview_title;
+  GtkTextView    *preview_text;
+  char            preview_call[sizeof(((SkimStation *)0)->call)];
+  double          preview_hz;
+  double          preview_center;
   GtkTextView    *tuned_view;
   gboolean        pane_hand;     /* hand cursor currently shown over the pane */
   GtkLabel       *tuned_label;
-  GtkWidget      *tuned_scroll;  /* the decode pane's scroller                */
-  GtkWidget      *pane_sep;      /* separator between waterfall and pane      */
   GtkWidget      *head_sep;      /* hairline under the header — waterfall only */
   guint           view;          /* top area: VIEW_WF / VIEW_NONE (persisted
                                   * [ui] view); the decode pane is ALWAYS
                                   * visible                                   */
   gboolean        view_syncing;  /* toggle set by code, not by the user       */
+  GtkWidget      *wf_zoom, *wf_fit;
   GtkWidget      *wf_btn;        /* header toggle: waterfall on / off         */
   SkimWfView     *wf;            /* M8 waterfall view                         */
   int             palette;       /* waterfall colour scheme (persisted [ui]) — the
@@ -231,6 +241,8 @@ typedef struct {
 static SkimPipeline *pipeline_create(App *app);
 static void replay_stop(App *app);
 static void replay_start(App *app);
+static void settings_save(const App *app);
+static void decode_font_apply(App *app);
 
 /* The bottom pane's header: the station heard on the tuned frequency (the
  * frequency itself lives in the footer). */
@@ -449,21 +461,21 @@ static void mark_tokens(App *app, gsize back, gboolean fresh) {
   g_free(slice);                         /* a trailing token is still open   */
 }
 
-/* Swap the pane to the fixed station's history (or, with nothing fixed,
- * to whatever history sits near the VFO). A live over region re-dims its
- * draft tail and re-arms the widget-side region size. */
+static SkimFreqSlot *tuned_pane_slot(const App *app) {
+  if (app->tuned_call[0]) {
+    return skim_freq_table_find(app->freq_logs, app->tuned_slot_hz, FREQLOG_ROUTE_HZ);
+  }
+  return app->vfo_hz > 0
+      ? skim_freq_table_find(app->freq_logs, app->vfo_hz, TUNED_WINDOW_HZ) : NULL;
+}
+
+/* Swap the pane to the fixed station's history, or to the nearest VFO slot. */
 static void tuned_pane_reload(App *app) {
   app->ctr_reload++;
   gtk_text_buffer_set_text(app->tuned, "", -1);
   app->pane_over    = 0;
   app->pane_over_id = 0;
-  SkimFreqSlot *fl = NULL;
-  if (app->tuned_call[0]) {
-    fl = skim_freq_table_find(app->freq_logs, app->tuned_slot_hz,
-                              FREQLOG_ROUTE_HZ);
-  } else if (app->vfo_hz > 0) {
-    fl = skim_freq_table_find(app->freq_logs, app->vfo_hz, TUNED_WINDOW_HZ);
-  }
+  const SkimFreqSlot *fl = tuned_pane_slot(app);
   if (g_getenv("SKIM_PANE_DEBUG")) {
     g_printerr("pane: reload fixed '%s' slot %.2f vfo %.2f -> %s (%.2f, "
                "%zu ch)\n", app->tuned_call, app->tuned_slot_hz, app->vfo_hz,
@@ -499,7 +511,7 @@ static void tuned_pane_reload(App *app) {
  * pane text in one append. */
 
 typedef enum { EV_STATION, EV_GONE, EV_TEXT, EV_OVER, EV_VFO, EV_STATE,
-               EV_SPECTRUM } EvKind;
+               EV_SPECTRUM, EV_CLEAR_TUNED } EvKind;
 
 typedef struct {
   EvKind      kind;
@@ -531,8 +543,13 @@ static void apply_station(App *app, const SkimStation *st) {
    * 2026-08-01: 3→16 ms/drain over minutes, main thread to 99 %). */
   SkimRow *r = g_hash_table_lookup(app->row_by_call, st->call);
   if (r) {
+    const gboolean row_changed = r->st.freq_hz != st->freq_hz ||
+                                 r->st.cq != st->cq ||
+                                 strcmp(r->st.mode, st->mode) != 0;
     r->st = *st;
-    g_list_model_items_changed(G_LIST_MODEL(app->stations), r->pos, 1, 1);
+    if (row_changed) {
+      g_list_model_items_changed(G_LIST_MODEL(app->stations), r->pos, 1, 1);
+    }
   } else {
     SkimRow *nr = skim_row_new(st);
     nr->pos = g_list_model_get_n_items(G_LIST_MODEL(app->stations));
@@ -576,6 +593,349 @@ static void apply_gone(App *app, const SkimStation *st) {
       ABS(st->freq_hz - app->vfo_hz) <= TUNED_WINDOW_HZ) {
     app->resolve_pending = TRUE;         /* once per drain, at the end       */
   }
+}
+
+static void clear_station_rows(App *app) {
+  g_hash_table_remove_all(app->row_by_call);
+  g_list_store_remove_all(app->stations);
+}
+
+static gboolean is_cw_station(gpointer item, gpointer user_data) {
+  (void)user_data;
+  return strcmp(SKIM_ROW(item)->st.mode, "CW") == 0;
+}
+
+static gint compare_station_frequency(gconstpointer a, gconstpointer b,
+                                      gpointer user_data) {
+  (void)user_data;
+  const SkimStation *first = &((const SkimRow *)a)->st;
+  const SkimStation *second = &((const SkimRow *)b)->st;
+  if (first->freq_hz < second->freq_hz) { return -1; }
+  if (first->freq_hz > second->freq_hz) { return 1; }
+  return strcmp(first->call, second->call);
+}
+
+static void cw_row_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
+                         gpointer user_data) {
+  (void)factory; (void)user_data;
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_margin_start(row, 10);
+  gtk_widget_set_margin_end(row, 10);
+  gtk_widget_set_margin_top(row, 4);
+  gtk_widget_set_margin_bottom(row, 4);
+
+  GtkWidget *call = gtk_label_new(NULL);
+  gtk_label_set_xalign(GTK_LABEL(call), 0.0);
+  gtk_label_set_ellipsize(GTK_LABEL(call), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand(call, TRUE);
+  gtk_widget_add_css_class(call, "heading");
+  gtk_box_append(GTK_BOX(row), call);
+
+  GtkWidget *frequency = gtk_label_new(NULL);
+  gtk_widget_add_css_class(frequency, "numeric");
+  gtk_widget_add_css_class(frequency, "dim-label");
+  gtk_box_append(GTK_BOX(row), frequency);
+  gtk_list_item_set_child(item, row);
+  gtk_list_item_set_activatable(item, FALSE);
+}
+
+static void cw_row_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
+                        gpointer user_data) {
+  (void)factory; (void)user_data;
+  const SkimStation *station = &SKIM_ROW(gtk_list_item_get_item(item))->st;
+  GtkWidget *row = gtk_list_item_get_child(item);
+  char call[sizeof(station->call) + 3];
+  char frequency[32];
+  g_snprintf(call, sizeof(call), "%s%s", station->cq ? "CQ " : "", station->call);
+  g_snprintf(frequency, sizeof(frequency), "%.3f kHz", station->freq_hz / 1000.0);
+  gtk_label_set_text(GTK_LABEL(gtk_widget_get_first_child(row)), call);
+  gtk_label_set_text(GTK_LABEL(gtk_widget_get_last_child(row)), frequency);
+}
+
+static void cw_pane_items_changed(GListModel *model, guint pos, guint removed,
+                                  guint added, gpointer user_data) {
+  (void)pos; (void)removed; (void)added;
+  gtk_widget_set_visible(GTK_WIDGET(user_data), g_list_model_get_n_items(model) == 0);
+}
+
+static GListModel *cw_station_model(GListStore *stations) {
+  GtkFilterListModel *cw = gtk_filter_list_model_new(
+      G_LIST_MODEL(g_object_ref(stations)),
+      GTK_FILTER(gtk_custom_filter_new(is_cw_station, NULL, NULL)));
+  return G_LIST_MODEL(gtk_sort_list_model_new(
+      G_LIST_MODEL(cw), GTK_SORTER(gtk_custom_sorter_new(compare_station_frequency,
+                                                       NULL, NULL))));
+}
+
+static GtkWidget *cw_pane_new(GListModel *sorted) {
+  GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
+  g_signal_connect(factory, "setup", G_CALLBACK(cw_row_setup), NULL);
+  g_signal_connect(factory, "bind", G_CALLBACK(cw_row_bind), NULL);
+  GtkWidget *list = gtk_list_view_new(GTK_SELECTION_MODEL(
+      gtk_no_selection_new(g_object_ref(sorted))), factory);
+  gtk_list_view_set_show_separators(GTK_LIST_VIEW(list), TRUE);
+
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER,
+                                GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+
+  GtkWidget *empty = gtk_label_new("No CW callsigns yet");
+  gtk_widget_add_css_class(empty, "dim-label");
+  gtk_widget_set_can_target(empty, FALSE);
+  GtkWidget *body = gtk_overlay_new();
+  gtk_overlay_set_child(GTK_OVERLAY(body), scroll);
+  gtk_overlay_add_overlay(GTK_OVERLAY(body), empty);
+  gtk_widget_set_vexpand(body, TRUE);
+  g_signal_connect_object(sorted, "items-changed", G_CALLBACK(cw_pane_items_changed),
+                          empty, 0);
+  cw_pane_items_changed(G_LIST_MODEL(sorted), 0, 0, 0, empty);
+
+  GtkWidget *heading = gtk_label_new("Live CW callsigns");
+  gtk_label_set_xalign(GTK_LABEL(heading), 0.0);
+  gtk_widget_add_css_class(heading, "heading");
+  gtk_widget_set_margin_start(heading, 12);
+  gtk_widget_set_margin_top(heading, 8);
+  gtk_widget_set_margin_bottom(heading, 10);
+  GtkWidget *pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_size_request(pane, 225, -1);
+  gtk_box_append(GTK_BOX(pane), heading);
+  gtk_box_append(GTK_BOX(pane), body);
+  return pane;
+}
+
+typedef struct {
+  GtkLabel *call;
+  GtkEditable *view;
+  char *shown;
+  char call_name[sizeof(((SkimStation *)0)->call)];
+} BandDecodeRow;
+
+static void band_decode_row_free(gpointer data) {
+  BandDecodeRow *row = data;
+  g_free(row->shown);
+  g_free(row);
+}
+
+static void preview_end(App *app) {
+  if (app->closing || !app->preview_call[0]) { return; }
+  app->preview_call[0] = 0;
+  gtk_stack_set_visible_child_name(app->left_stack, "tuned");
+  skim_wf_view_center_on(app->wf, app->preview_center);
+}
+
+static void preview_refresh(App *app) {
+  if (!app->preview_call[0]) { return; }
+  const SkimFreqSlot *slot = skim_freq_table_find(app->freq_logs, app->preview_hz, FREQLOG_ROUTE_HZ);
+  const char *text = slot ? skim_pane_log_text(slot->log) : "";
+  GtkTextBuffer *buf = gtk_text_view_get_buffer(app->preview_text);
+  GtkTextIter start, end;
+  gtk_text_buffer_get_bounds(buf, &start, &end);
+  g_autofree char *old = gtk_text_buffer_get_text(buf, &start, &end, FALSE);
+  if (g_strcmp0(old, text) == 0) { return; }
+  gtk_text_buffer_set_text(buf, text, -1);
+  gtk_text_buffer_get_end_iter(buf, &end);
+  gtk_text_view_scroll_to_iter(app->preview_text, &end, 0, TRUE, 0, 1);
+}
+
+static void preview_click(GtkButton *button, gpointer user) {
+  App *app = user;
+  const char *call = gtk_label_get_text(GTK_LABEL(gtk_button_get_child(button)));
+  if (app->closing || !*call) { return; }
+  if (g_str_equal(call, app->preview_call)) { preview_end(app); return; }
+  SkimRow *row = g_hash_table_lookup(app->row_by_call, call);
+  if (!row) { return; }
+  if (!app->preview_call[0]) { app->preview_center = skim_wf_view_center(app->wf); }
+  g_strlcpy(app->preview_call, call, sizeof(app->preview_call));
+  app->preview_hz = row->st.freq_hz;
+  skim_wf_view_center_on(app->wf, app->preview_hz);
+  char title[128];
+  g_snprintf(title, sizeof(title), "%s   %.3f kHz", call, app->preview_hz / 1000.0);
+  gtk_label_set_text(app->preview_title, title);
+  gtk_stack_set_visible_child_name(app->left_stack, "preview");
+  preview_refresh(app);
+}
+
+static void band_decode_row_update(App *app, GtkListItem *item, gboolean rebind) {
+  BandDecodeRow *row = g_object_get_data(G_OBJECT(item), "band-decode-row");
+  const SkimStation *st = &SKIM_ROW(gtk_list_item_get_item(item))->st;
+  const SkimFreqSlot *slot = skim_freq_table_find(app->freq_logs, st->freq_hz, FREQLOG_ROUTE_HZ);
+  const char *text = slot ? skim_pane_log_text(slot->log) : "";
+  if (!rebind && g_strcmp0(row->shown, text) == 0) { return; }
+
+  const int position = gtk_editable_get_position(row->view);
+  int first, last;
+  const gboolean selected = gtk_editable_get_selection_bounds(row->view, &first, &last);
+  const gboolean focused = gtk_widget_get_state_flags(GTK_WIDGET(row->view)) & GTK_STATE_FLAG_FOCUS_WITHIN;
+  const gboolean follow = rebind || !focused || (!selected && position ==
+      g_utf8_strlen(gtk_editable_get_text(row->view), -1));
+  char *line = g_strdelimit(g_strdup(text), "\r\n\t", ' ');
+  gtk_editable_set_text(row->view, line);
+  g_free(line);
+  if (!follow && selected) {
+    gtk_editable_select_region(row->view, position == first ? last : first, position);
+  } else {
+    gtk_editable_set_position(row->view, follow ? -1 : position);
+  }
+  g_free(row->shown);
+  row->shown = g_strdup(text);
+}
+
+static void band_decode_setup(GtkSignalListItemFactory *factory, GtkListItem *item,
+                              gpointer user) {
+  (void)factory; (void)user;
+  BandDecodeRow *row = g_new0(BandDecodeRow, 1);
+  GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_margin_start(line, 12);
+  gtk_widget_set_margin_end(line, 12);
+  gtk_widget_set_margin_top(line, 4);
+  gtk_widget_set_margin_bottom(line, 4);
+  row->call = GTK_LABEL(gtk_label_new(NULL));
+  gtk_widget_set_size_request(GTK_WIDGET(row->call), 82, -1);
+  gtk_label_set_xalign(row->call, 0);
+  gtk_label_set_ellipsize(row->call, PANGO_ELLIPSIZE_END);
+  gtk_widget_add_css_class(GTK_WIDGET(row->call), "heading");
+  GtkWidget *button = gtk_button_new();
+  gtk_button_set_child(GTK_BUTTON(button), GTK_WIDGET(row->call));
+  gtk_widget_add_css_class(button, "flat");
+  gtk_widget_set_tooltip_text(button, "Center and preview this callsign. Click again to return.");
+  g_signal_connect(button, "clicked", G_CALLBACK(preview_click), user);
+  gtk_box_append(GTK_BOX(line), button);
+
+  GtkWidget *entry = gtk_entry_new();
+  row->view = GTK_EDITABLE(entry);
+  gtk_editable_set_editable(row->view, FALSE);
+  gtk_editable_set_width_chars(row->view, 1);
+  gtk_entry_set_has_frame(GTK_ENTRY(entry), FALSE);
+  gtk_widget_set_hexpand(entry, TRUE);
+  gtk_widget_add_css_class(entry, "band-decode-text");
+  gtk_box_append(GTK_BOX(line), entry);
+  gtk_list_item_set_child(item, line);
+  gtk_list_item_set_activatable(item, FALSE);
+  g_object_set_data_full(G_OBJECT(item), "band-decode-row", row, band_decode_row_free);
+}
+
+static void band_decode_bind(GtkSignalListItemFactory *factory, GtkListItem *item,
+                             gpointer user) {
+  (void)factory;
+  App *app = user;
+  BandDecodeRow *row = g_object_get_data(G_OBJECT(item), "band-decode-row");
+  const SkimStation *st = &SKIM_ROW(gtk_list_item_get_item(item))->st;
+  gtk_label_set_text(row->call, st->call);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(row->view), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                 st->call, -1);
+  const gboolean changed = strcmp(row->call_name, st->call) != 0;
+  g_strlcpy(row->call_name, st->call, sizeof(row->call_name));
+  band_decode_row_update(app, item, changed);
+  g_hash_table_add(app->band_decode_items, item);
+}
+
+static void band_decode_unbind(GtkSignalListItemFactory *factory, GtkListItem *item,
+                               gpointer user) {
+  (void)factory;
+  App *app = user;
+  g_hash_table_remove(app->band_decode_items, item);
+}
+
+static gboolean band_decode_tick(gpointer user) {
+  App *app = user;
+  if (app->closing) { return G_SOURCE_REMOVE; }
+  GHashTableIter iter;
+  gpointer item;
+  preview_refresh(app);
+  g_hash_table_iter_init(&iter, app->band_decode_items);
+  while (g_hash_table_iter_next(&iter, &item, NULL)) {
+    band_decode_row_update(app, GTK_LIST_ITEM(item), FALSE);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void band_decode_font_changed(GtkSpinButton *spin, gpointer user) {
+  App *app = user;
+  app->band_decode_font = gtk_spin_button_get_value_as_int(spin);
+  decode_font_apply(app);
+  settings_save(app);
+}
+
+static GtkWidget *left_pane_new(App *app, GtkWidget *tuned) {
+  app->left_stack = GTK_STACK(gtk_stack_new());
+  gtk_stack_add_named(app->left_stack, tuned, "tuned");
+  GtkWidget *pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  app->preview_title = GTK_LABEL(gtk_label_new(NULL));
+  gtk_label_set_ellipsize(app->preview_title, PANGO_ELLIPSIZE_END);
+  gtk_widget_add_css_class(GTK_WIDGET(app->preview_title), "heading");
+  gtk_widget_set_margin_top(GTK_WIDGET(app->preview_title), 10);
+  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget *back = gtk_button_new_with_label("Back");
+  g_signal_connect_swapped(back, "clicked", G_CALLBACK(preview_end), app);
+  gtk_box_append(GTK_BOX(header), back);
+  gtk_box_append(GTK_BOX(header), GTK_WIDGET(app->preview_title));
+  gtk_box_append(GTK_BOX(pane), header);
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(scroll, TRUE);
+  app->preview_text = GTK_TEXT_VIEW(gtk_text_view_new());
+  gtk_text_view_set_editable(app->preview_text, FALSE);
+  gtk_text_view_set_cursor_visible(app->preview_text, FALSE);
+  gtk_text_view_set_wrap_mode(app->preview_text, GTK_WRAP_WORD_CHAR);
+  gtk_text_view_set_left_margin(app->preview_text, 12);
+  gtk_widget_add_css_class(GTK_WIDGET(app->preview_text), "decode-pane");
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), GTK_WIDGET(app->preview_text));
+  gtk_box_append(GTK_BOX(pane), scroll);
+  gtk_stack_add_named(app->left_stack, pane, "preview");
+  return GTK_WIDGET(app->left_stack);
+}
+
+static GtkWidget *band_decode_pane_new(App *app, GListModel *stations) {
+  app->band_decode_items = g_hash_table_new(g_direct_hash, g_direct_equal);
+  GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
+  g_signal_connect(factory, "setup", G_CALLBACK(band_decode_setup), app);
+  g_signal_connect(factory, "bind", G_CALLBACK(band_decode_bind), app);
+  g_signal_connect(factory, "unbind", G_CALLBACK(band_decode_unbind), app);
+  GtkWidget *list = gtk_list_view_new(GTK_SELECTION_MODEL(
+      gtk_no_selection_new(g_object_ref(stations))), factory);
+  gtk_list_view_set_show_separators(GTK_LIST_VIEW(list), TRUE);
+  GtkWidget *scroll = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), list);
+
+  GtkWidget *empty = gtk_label_new("No CW callsigns yet");
+  gtk_widget_add_css_class(empty, "dim-label");
+  gtk_widget_set_can_target(empty, FALSE);
+  GtkWidget *body = gtk_overlay_new();
+  gtk_overlay_set_child(GTK_OVERLAY(body), scroll);
+  gtk_overlay_add_overlay(GTK_OVERLAY(body), empty);
+  gtk_widget_set_vexpand(body, TRUE);
+  gtk_widget_set_size_request(body, -1, 96);
+  g_signal_connect_object(stations, "items-changed", G_CALLBACK(cw_pane_items_changed), empty, 0);
+  cw_pane_items_changed(stations, 0, 0, 0, empty);
+
+  GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_start(header, 12);
+  gtk_widget_set_margin_end(header, 12);
+  gtk_widget_set_margin_top(header, 6);
+  gtk_widget_set_margin_bottom(header, 6);
+  GtkWidget *heading = gtk_label_new("CW decodes by callsign");
+  gtk_widget_add_css_class(heading, "heading");
+  gtk_widget_set_hexpand(heading, TRUE);
+  gtk_label_set_xalign(GTK_LABEL(heading), 0);
+  gtk_box_append(GTK_BOX(header), heading);
+  GtkWidget *font_label = gtk_label_new_with_mnemonic("_Text size");
+  GtkWidget *font = gtk_spin_button_new_with_range(7, 24, 1);
+  gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(font), TRUE);
+  gtk_spin_button_set_value(GTK_SPIN_BUTTON(font), app->band_decode_font);
+  gtk_label_set_mnemonic_widget(GTK_LABEL(font_label), font);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(font), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                 "CW decodes text size", -1);
+  g_signal_connect(font, "value-changed", G_CALLBACK(band_decode_font_changed), app);
+  gtk_box_append(GTK_BOX(header), font_label);
+  gtk_box_append(GTK_BOX(header), font);
+
+  GtkWidget *pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_append(GTK_BOX(pane), header);
+  gtk_box_append(GTK_BOX(pane), body);
+  gtk_widget_set_size_request(pane, 300, -1);
+  app->band_decode_tick_id = g_timeout_add(250, band_decode_tick, app);
+  return pane;
 }
 
 /* The waterfall's callsign column is a snapshot of the station table: one
@@ -688,7 +1048,7 @@ static void apply_over(App *app, double freq_hz, SkimPaneOpKind kind,
   SkimFreqSlot *fl = freqlog_get(app, freq_hz);
   const gsize before = skim_pane_log_over_len(fl->log);
   const SkimPaneOp op = { kind, erase, final_len, (char *)text, NULL };
-  skim_pane_log_apply(fl->log, &op);
+  const gsize hidden = skim_pane_log_apply(fl->log, &op);
   const gboolean routed = pane_routed(app, freq_hz);
   if (g_getenv("SKIM_PANE_DEBUG")) {
     g_printerr("pane: over %s %.2f len %zu final %u erase %u %s |%s|\n",
@@ -717,8 +1077,9 @@ static void apply_over(App *app, double freq_hz, SkimPaneOpKind kind,
     gtk_text_buffer_delete(app->tuned, &s, &e);
     gtk_text_buffer_get_end_iter(app->tuned, &e);
   }
+  text += hidden;
   const gsize tlen = strlen(text);
-  const gsize fin  = MIN((gsize)final_len, tlen);
+  const gsize fin  = MIN((gsize)final_len - MIN((gsize)final_len, hidden), tlen);
   gtk_text_buffer_insert(app->tuned, &e, text, (gint)fin);
   if (tlen > fin) {
     gtk_text_buffer_get_end_iter(app->tuned, &e);
@@ -775,10 +1136,12 @@ static void apply_state(App *app, gboolean connected, const char *detail) {
      * back. (App-initiated stops land here with pipeline already NULL.) */
     skim_pipeline_stop(app->pipeline);
     g_clear_pointer(&app->pipeline, skim_pipeline_free);
+    clear_station_rows(app);
     app->vfo_hz = 0;
     app->tuned_call[0] = '\0';
     app->tuned_slot_hz = 0;
     tuned_label_update(app, NULL);
+    wf_stations_sync(app);
     adw_window_title_set_subtitle(app->title, "connection lost — searching…");
   }
 }
@@ -804,7 +1167,7 @@ static gboolean evq_drain(gpointer data) {
   app->evq = g_ptr_array_new_with_free_func(ev_free);
   app->evq_scheduled = FALSE;
   g_mutex_unlock(&app->evq_lock);
-  if (app->closing) {                          /* widgets are gone — drop   */
+  if (app->closing || (app->starting && app->starting_receiver != app->receiver)) {
     g_ptr_array_unref(batch);
     return G_SOURCE_REMOVE;
   }
@@ -832,7 +1195,8 @@ static gboolean evq_drain(gpointer data) {
       }
       break;
     case EV_STATION:
-      if (GPOINTER_TO_UINT(g_hash_table_lookup(last, ev->st.call)) == i + 1) {
+      if ((app->pipeline || app->starting) &&
+          GPOINTER_TO_UINT(g_hash_table_lookup(last, ev->st.call)) == i + 1) {
         apply_station(app, &ev->st);
         st_dirty = TRUE;
       }
@@ -855,6 +1219,12 @@ static gboolean evq_drain(gpointer data) {
     case EV_STATE:
       apply_state(app, ev->connected, ev->str);
       break;
+    case EV_CLEAR_TUNED: {
+      SkimFreqSlot *slot = tuned_pane_slot(app);
+      if (slot) { skim_pane_log_clear(slot->log); }
+      tuned_pane_reload(app);
+      break;
+    }
     }
   }
   pane_flush(app, pane);
@@ -894,6 +1264,19 @@ static void ev_post(App *app, Ev *ev) {
   app->evq_scheduled = TRUE;
   g_mutex_unlock(&app->evq_lock);
   if (need) { g_idle_add(evq_drain, app); }
+}
+
+static void discard_pending_events(App *app) {
+  g_mutex_lock(&app->evq_lock);
+  g_ptr_array_set_size(app->evq, 0);
+  g_mutex_unlock(&app->evq_lock);
+}
+
+static void on_clear_tuned(GtkButton *button, gpointer user) {
+  (void)button;
+  Ev *event = g_new0(Ev, 1);
+  event->kind = EV_CLEAR_TUNED;
+  ev_post(user, event);
 }
 
 static void pipe_station_cb(const SkimStation *st, gpointer user) {
@@ -990,6 +1373,11 @@ static gboolean age_tick(gpointer data) {
 static gboolean status_tick(gpointer data) {
   App *app = data;
   if (app->closing) { return G_SOURCE_REMOVE; }
+  if (app->wf && app->view == VIEW_WF) {
+    char label[48];
+    g_snprintf(label, sizeof(label), "Fit · %.4g kHz", skim_wf_view_span(app->wf) / 1000.0);
+    gtk_button_set_label(GTK_BUTTON(app->wf_fit), label);
+  }
   char rbn[64] = "";
   if (app->rbn) {
     g_snprintf(rbn, sizeof(rbn), " · feed :%u (%u)",
@@ -1030,11 +1418,24 @@ static char *settings_file(void) {
  * choice, so it migrates to the default order — read as an explicit TCP
  * address it would keep every existing install off the socket for good.
  * Only a changed host or port was deliberate and becomes ws://host:port. */
-static char *settings_load_server(void) {
+static char *settings_load_server(guint *iq_rate, guint *receiver) {
   char *path = settings_file();
   GKeyFile *kf = g_key_file_new();
   char *server = NULL;
+  *iq_rate = 192000;
+  int rx = 0;
   if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    rx = g_key_file_get_integer(kf, "tci", "receiver", NULL);
+    if (g_key_file_has_key(kf, "tci", "iq_rate", NULL)) {
+      GError *error = NULL;
+      const gint rate = g_key_file_get_integer(kf, "tci", "iq_rate", &error);
+      if (!error && rate >= 0 && skim_tci_iq_rate_supported((guint)rate)) {
+        *iq_rate = (guint)rate;
+      } else {
+        g_warning("settings: invalid [tci] iq_rate, using %u Hz", *iq_rate);
+      }
+      g_clear_error(&error);
+    }
     if (g_key_file_has_key(kf, "tci", "server", NULL)) {
       server = g_key_file_get_string(kf, "tci", "server", NULL);
       server = g_strstrip(server ? server : g_strdup(""));
@@ -1058,6 +1459,9 @@ static char *settings_load_server(void) {
   }
   g_key_file_free(kf);
   g_free(path);
+  const int override = skim_tci_receiver_override();
+  *receiver = override >= 0 ? (guint)override :
+      (rx >= 0 && rx < SKIM_TCI_RECEIVER_COUNT ? (guint)rx : 0);
   return server ? server : g_strdup("");
 }
 
@@ -1074,17 +1478,19 @@ static gboolean settings_load_cq_only(void) {
   return v;
 }
 
-static int settings_load_decode_font(void) {
+static int settings_load_font(const char *key, int default_size, int min, int max) {
   char *path = settings_file();
   GKeyFile *kf = g_key_file_new();
-  int v = 11;
-  if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL) &&
-      g_key_file_has_key(kf, "ui", "decode_font_pt", NULL)) {
-    v = g_key_file_get_integer(kf, "ui", "decode_font_pt", NULL);
+  int size = default_size;
+  if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+    GError *error = NULL;
+    int saved = g_key_file_get_integer(kf, "ui", key, &error);
+    if (!error) { size = saved; }
+    g_clear_error(&error);
   }
   g_key_file_free(kf);
   g_free(path);
-  return CLAMP(v, 8, 32);
+  return CLAMP(size, min, max);
 }
 
 /* Protocol words tinted by role (gh#12): ON unless the user switched it off. */
@@ -1282,6 +1688,9 @@ static void settings_save(const App *app) {
   GKeyFile *kf = g_key_file_new();
   g_key_file_load_from_file(kf, path, G_KEY_FILE_KEEP_COMMENTS, NULL);
   g_key_file_set_string(kf, "tci", "server", app->server);
+  if (skim_tci_receiver_override() < 0) {
+    g_key_file_set_integer(kf, "tci", "receiver", app->receiver);
+  }
   g_key_file_remove_key(kf, "tci", "host", NULL);   /* pre-#39 keys       */
   g_key_file_remove_key(kf, "tci", "port", NULL);
   g_key_file_set_string(kf, "decode", "mode", app->dec_mode ? "rtty" : "cw");
@@ -1301,6 +1710,7 @@ static void settings_save(const App *app) {
   g_key_file_set_integer(kf, "rbn", "fold_s", app->rbn_fold_s);
   g_key_file_set_boolean(kf, "scp", "auto_update", app->scp_auto);
   g_key_file_set_integer(kf, "ui", "decode_font_pt", app->decode_font);
+  g_key_file_set_integer(kf, "ui", "band_decode_font_pt", app->band_decode_font);
   g_key_file_set_integer(kf, "ui", "palette", app->palette);
   g_key_file_set_boolean(kf, "ui", "keyword_colours", app->kw_colours);
   g_key_file_set_string(kf, "ui", "view",
@@ -1316,6 +1726,12 @@ static void settings_save(const App *app) {
   g_key_file_free(kf);
   g_free(dir);
   g_free(path);
+}
+
+static void receiver_title_update(App *app) {
+  g_autofree char *title = g_strdup_printf("Skimmer for Linux — RX %u", app->receiver);
+  adw_window_title_set_title(app->title, title);
+  gtk_window_set_title(app->window, title);
 }
 
 /* --- MASTER.SCP kept current (gh#15) ------------------------------------------------------
@@ -1381,12 +1797,21 @@ static void rbn_apply(App *app) {
  * the space when the waterfall hides. The engine computes spectrum rows
  * ONLY while the waterfall shows. (Until 2026-09-05 a second toggle put the
  * station list here; the column's tooltip carries its columns now.) */
+static void on_wf_zoom(GtkButton *button, gpointer user) {
+  App *app = user;
+  const int direction = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "zoom"));
+  if (!direction) {
+    skim_wf_view_fit(app->wf);
+  } else {
+    skim_wf_view_set_span(app->wf, skim_wf_view_span(app->wf) * (direction > 0 ? 0.5 : 2.0));
+  }
+}
+
 static void view_apply(App *app) {
+  gtk_widget_set_visible(app->wf_zoom, app->view == VIEW_WF);
   const gboolean top = app->view == VIEW_WF;
   gtk_widget_set_visible(GTK_WIDGET(app->wf), top);
-  gtk_widget_set_visible(app->pane_sep, top);
   gtk_widget_set_visible(app->head_sep, top);
-  gtk_widget_set_vexpand(app->tuned_scroll, !top);
   if (app->pipeline) {
     skim_pipeline_set_spectrum_enabled(app->pipeline, top);
   }
@@ -1420,12 +1845,13 @@ static void decode_font_apply(App *app) {
         gdk_display_get_default(), GTK_STYLE_PROVIDER(app->css),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   }
-  char rule[256];
+  char rule[320];
   g_snprintf(rule, sizeof(rule),
              "textview.decode-pane { "
              "font-family: \"Adwaita Sans\", \"Cantarell\", sans-serif; "
-             "font-size: %dpt; }",
-             app->decode_font);
+             "font-size: %dpt; } "
+             "entry.band-decode-text { font-size: %dpt; }",
+             app->decode_font, app->band_decode_font);
   gtk_css_provider_load_from_string(app->css, rule);
 }
 
@@ -1460,9 +1886,11 @@ static void start_pipeline_done(GObject *src, GAsyncResult *res, gpointer user) 
     g_clear_pointer(&app->starting, skim_pipeline_free);
     return;
   }
-  if (!ok) {
+  const gboolean receiver_changed = app->starting_receiver != app->receiver;
+  if (!ok || receiver_changed) {
     g_clear_error(&err);                       /* scanner keeps trying       */
     g_clear_pointer(&app->starting, skim_pipeline_free);
+    if (receiver_changed) { discard_pending_events(app); }
     return;
   }
   app->pipeline = app->starting;
@@ -1543,6 +1971,7 @@ static void probe_done(GObject *src, GAsyncResult *res, gpointer user) {
   /* Somebody answers — bring the pipeline up off the main thread. Its own
    * start() walks the same order and takes the first server that completes
    * the handshake. */
+  app->starting_receiver = app->receiver;
   app->starting = pipeline_create(app);
   adw_window_title_set_subtitle(app->title, "connecting…");
   GTask *t = g_task_new(NULL, NULL, start_pipeline_done, app);
@@ -1563,13 +1992,15 @@ static SkimPipeline *pipeline_create(App *app) {
   g_mkdir_with_parents(logdir, 0755);
   GDateTime *now = g_date_time_new_now_local();
   char *day  = g_date_time_format(now, "%Y-%m-%d");
-  char *dlog = g_strdup_printf("%s/decodes-%s.log", logdir, day);
+  char *dlog = app->receiver ? g_strdup_printf("%s/decodes-%s-rx%u.log", logdir, day, app->receiver)
+                             : g_strdup_printf("%s/decodes-%s.log", logdir, day);
   g_date_time_unref(now);
   g_free(day);
   g_free(logdir);
   SkimPipelineConfig cfg = {
     .server = app->server,
-    .iq_rate = 192000,
+    .iq_rate = app->iq_rate,
+    .receiver = app->receiver,
     .mode = app->dec_mode ? SKIM_PIPELINE_MODE_RTTY : SKIM_PIPELINE_MODE_CW,
     .cw_engine = app->cw_engine ? SKIM_CW_ENGINE_DEEPCW : SKIM_CW_ENGINE_V2,
     .chan_bw_hz = 0,                           /* mode default: 125/250 Hz   */
@@ -1767,6 +2198,7 @@ static void on_pref_server_changed(GtkEditable *row, gpointer user) {
 static void prefs_closed(AdwDialog *dlg, gpointer user) {
   App *app = user;
   GtkWidget *row  = g_object_get_data(G_OBJECT(dlg), "server-row");
+  GtkWidget *rxrow = g_object_get_data(G_OBJECT(dlg), "receiver-row");
   GtkWidget *mrow = g_object_get_data(G_OBJECT(dlg), "mode-row");
   GtkWidget *erow = g_object_get_data(G_OBJECT(dlg), "engine-row");
   GtkWidget *drow = g_object_get_data(G_OBJECT(dlg), "device-row");
@@ -1823,6 +2255,8 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
   gboolean scp_auto = adw_switch_row_get_active(ADW_SWITCH_ROW(scprow));
   gboolean scp_changed = scp_auto != app->scp_auto;
   gboolean server_changed = g_strcmp0(server, app->server) != 0;
+  const guint receiver = adw_combo_row_get_selected(ADW_COMBO_ROW(rxrow));
+  const gboolean receiver_changed = receiver < SKIM_TCI_RECEIVER_COUNT && receiver != app->receiver;
   gboolean mode_changed = dec_mode != app->dec_mode;
   gboolean engine_changed = cw_engine != app->cw_engine;
   gboolean device_changed = dcw_device != app->dcw_device;
@@ -1892,7 +2326,11 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
     g_free(app->dcw_model);
     app->dcw_model = g_strdup(dcw_model);
   }
-  if (server_changed || mode_changed || engine_changed ||
+  if (receiver_changed) {
+    app->receiver = receiver;
+    receiver_title_update(app);
+  }
+  if (server_changed || receiver_changed || mode_changed || engine_changed ||
       device_changed || model_changed || cq_changed || round_changed ||
       font_changed || rbn_changed || scp_changed) {
     settings_save(app);
@@ -1909,17 +2347,31 @@ static void prefs_closed(AdwDialog *dlg, gpointer user) {
   /* The pipeline's config carries the feed pointer — an RBN change needs a
    * fresh pipeline just like a server change does; a mode or engine change
    * swaps the backend (and the bank geometry), which only a rebuild can do. */
-  if (server_changed || mode_changed || engine_changed ||
+  if (server_changed || receiver_changed || mode_changed || engine_changed ||
       device_rebuild || rbn_changed) {
     const gboolean replaying = app->replay_thread != NULL;
     if (replaying) { replay_stop(app); }        /* feeder off BEFORE the free */
     if (app->pipeline) {
       skim_pipeline_stop(app->pipeline);
       g_clear_pointer(&app->pipeline, skim_pipeline_free);
+      clear_station_rows(app);
       app->vfo_hz = 0;
       app->tuned_call[0] = '\0';
       app->tuned_slot_hz = 0;
       tuned_label_update(app, NULL);
+      wf_stations_sync(app);
+    }
+    if (receiver_changed) {
+      discard_pending_events(app);
+      clear_station_rows(app);
+      g_clear_pointer(&app->freq_logs, skim_freq_table_free);
+      app->freq_logs = skim_freq_table_new(FREQLOG_MAX);
+      app->vfo_hz = 0;
+      app->tuned_call[0] = '\0';
+      app->tuned_slot_hz = 0;
+      tuned_label_update(app, NULL);
+      tuned_pane_reload(app);
+      skim_wf_view_reset(app->wf);
     }
     if (replaying) { replay_start(app); } else { scan_tick(app); }
   }
@@ -1961,6 +2413,14 @@ static void prefs_open(GtkButton *btn, gpointer user) {
   gtk_editable_set_text(GTK_EDITABLE(row), app->server);
   g_signal_connect(row, "changed", G_CALLBACK(on_pref_server_changed), NULL);
   adw_preferences_group_add(ADW_PREFERENCES_GROUP(grp), row);
+  GtkWidget *rxrow = adw_combo_row_new();
+  static const char *RECEIVERS[] = { "RX 0", "RX 1", "RX 2", "RX 3", NULL };
+  g_autoptr(GtkStringList) receivers = gtk_string_list_new(RECEIVERS);
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(rxrow), "Receiver");
+  adw_combo_row_set_model(ADW_COMBO_ROW(rxrow), G_LIST_MODEL(receivers));
+  adw_combo_row_set_selected(ADW_COMBO_ROW(rxrow), app->receiver);
+  gtk_widget_set_sensitive(rxrow, skim_tci_receiver_override() < 0);
+  adw_preferences_group_add(ADW_PREFERENCES_GROUP(grp), rxrow);
   adw_preferences_page_add(p_radio, ADW_PREFERENCES_GROUP(grp));
 
   GtkWidget *dgrp = adw_preferences_group_new();
@@ -2260,6 +2720,7 @@ static void prefs_open(GtkButton *btn, gpointer user) {
   adw_preferences_page_add(p_disp, ADW_PREFERENCES_GROUP(ugrp));
 
   g_object_set_data(G_OBJECT(dlg), "server-row", row);
+  g_object_set_data(G_OBJECT(dlg), "receiver-row", rxrow);
   g_object_set_data(G_OBJECT(dlg), "mode-row", mrow);
   g_object_set_data(G_OBJECT(dlg), "engine-row", erow);
   g_object_set_data(G_OBJECT(dlg), "device-row", drow);
@@ -2412,6 +2873,7 @@ static void act_prefs(GSimpleAction *action, GVariant *param, gpointer user) {
  * 2026-08-01). */
 static void on_wf_call_clicked(const char *call, double hz, gpointer user) {
   App *app = user;
+  preview_end(app);
   if (app->pipeline) {
     skim_pipeline_tune(app->pipeline, hz);
     skim_pipeline_spot_clicked(app->pipeline, call, hz);
@@ -2563,6 +3025,7 @@ static void app_teardown(App *app) {
                                                 * must now drop             */
   g_clear_handle_id(&app->status_tick_id, g_source_remove);
   g_clear_handle_id(&app->age_tick_id, g_source_remove);
+  g_clear_handle_id(&app->band_decode_tick_id, g_source_remove);
   g_clear_handle_id(&app->lag_tick_id, g_source_remove);
   g_clear_handle_id(&app->scan_tick_id, g_source_remove);
   replay_stop(app);                            /* SKIM_IQ_FILE feeder, if any */
@@ -2612,11 +3075,11 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
 
   GtkWidget *window = adw_application_window_new(gtk_app);
   gtk_window_set_title(GTK_WINDOW(window), "Skimmer for Linux");
-  gtk_window_set_default_size(GTK_WINDOW(window), 900, 640);
+  gtk_window_set_default_size(GTK_WINDOW(window), 1120, 640);
   app->window       = GTK_WINDOW(window);
   g_signal_connect(window, "close-request", G_CALLBACK(on_close_request), app);
   g_signal_connect(gtk_app, "shutdown", G_CALLBACK(on_shutdown), app);
-  app->server       = settings_load_server();
+  app->server       = settings_load_server(&app->iq_rate, &app->receiver);
   app->dec_mode     = settings_load_mode();
   app->cw_engine    = settings_load_engine();
   app->dcw_device   = settings_load_device();
@@ -2625,7 +3088,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   skim_decode_deepcw_set_model(app->dcw_model);
   app->cq_only      = settings_load_cq_only();
   app->spot_round   = settings_load_spot_round();
-  app->decode_font  = settings_load_decode_font();
+  app->decode_font  = settings_load_font("decode_font_pt", 11, 8, 32);
+  app->band_decode_font = settings_load_font("band_decode_font_pt", 9, 7, 24);
   app->view         = settings_load_view();
   app->palette      = settings_load_palette();
   app->kw_colours   = settings_load_kw_colours();
@@ -2634,7 +3098,8 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   app->scp_auto = settings_load_scp_auto();
   scp_apply(app);                /* first look 15 s from now, if one is due  */
 
-  app->title = ADW_WINDOW_TITLE(adw_window_title_new("Skimmer for Linux", ""));
+  app->title = ADW_WINDOW_TITLE(adw_window_title_new("", ""));
+  receiver_title_update(app);
   GtkWidget *header = adw_header_bar_new();
   adw_header_bar_set_title_widget(ADW_HEADER_BAR(header),
                                   GTK_WIDGET(app->title));
@@ -2670,6 +3135,19 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   gtk_widget_set_tooltip_text(app->wf_btn, "Waterfall");
   g_signal_connect(app->wf_btn, "toggled", G_CALLBACK(on_view_toggled), app);
   adw_header_bar_pack_end(ADW_HEADER_BAR(header), app->wf_btn);
+  app->wf_zoom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_add_css_class(app->wf_zoom, "linked");
+  const char *tips[] = {"Zoom out", "Fit full IQ bandwidth (double-click waterfall)",
+                        "Zoom in (Ctrl + mouse wheel over a signal)"};
+  for (int i = 0; i < 3; i++) {
+    GtkWidget *b = gtk_button_new_with_label(i == 0 ? "−" : i == 1 ? "Fit" : "+");
+    if (i == 1) { app->wf_fit = b; }
+    gtk_widget_set_tooltip_text(b, tips[i]);
+    g_object_set_data(G_OBJECT(b), "zoom", GINT_TO_POINTER(i - 1));
+    g_signal_connect(b, "clicked", G_CALLBACK(on_wf_zoom), app);
+    gtk_box_append(GTK_BOX(app->wf_zoom), b);
+  }
+  adw_header_bar_pack_end(ADW_HEADER_BAR(header), app->wf_zoom);
 
   /* The station table's mirror: one SkimRow per tracked station, kept O(1)
    * by call (apply_station / apply_gone) — the waterfall's callsign column
@@ -2684,11 +3162,15 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   app->tuned_label = GTK_LABEL(gtk_label_new("Tuned: —"));
   gtk_label_set_xalign(app->tuned_label, 0.0);
   gtk_widget_add_css_class(GTK_WIDGET(app->tuned_label), "heading");
-  gtk_widget_set_margin_start(GTK_WIDGET(app->tuned_label), 12);
-  gtk_widget_set_margin_top(GTK_WIDGET(app->tuned_label), 8);
-  /* Breathing room under the header — station line and decode stream must
-   * not read as one block (Richard, 2026-07-16). */
-  gtk_widget_set_margin_bottom(GTK_WIDGET(app->tuned_label), 10);
+  GtkWidget *tuned_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_start(tuned_header, 12);
+  gtk_widget_set_margin_top(tuned_header, 6);
+  gtk_widget_set_margin_bottom(tuned_header, 6);
+  GtkWidget *clear_button = gtk_button_new_with_label("Clear");
+  gtk_widget_set_tooltip_text(clear_button, "Clear the tuned decode text");
+  g_signal_connect(clear_button, "clicked", G_CALLBACK(on_clear_tuned), app);
+  gtk_box_append(GTK_BOX(tuned_header), clear_button);
+  gtk_box_append(GTK_BOX(tuned_header), GTK_WIDGET(app->tuned_label));
 
   app->tuned = gtk_text_buffer_new(NULL);
   GtkTextIter end;
@@ -2757,7 +3239,27 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
   GtkWidget *tuned_scroll = gtk_scrolled_window_new();
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tuned_scroll), tuned_view);
   gtk_widget_set_size_request(tuned_scroll, -1, 160);
-  app->tuned_scroll = tuned_scroll;
+  gtk_widget_set_vexpand(tuned_scroll, TRUE);
+
+  GtkWidget *tuned_pane = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_size_request(tuned_pane, 220, -1);
+  gtk_box_append(GTK_BOX(tuned_pane), tuned_header);
+  gtk_box_append(GTK_BOX(tuned_pane), tuned_scroll);
+  GListModel *cw_stations = cw_station_model(app->stations);
+  GtkPaned *panes = GTK_PANED(gtk_paned_new(GTK_ORIENTATION_HORIZONTAL));
+  gtk_paned_set_start_child(panes, left_pane_new(app, tuned_pane));
+  gtk_paned_set_end_child(panes, cw_pane_new(cw_stations));
+  gtk_paned_set_resize_end_child(panes, FALSE);
+  gtk_paned_set_shrink_start_child(panes, FALSE);
+  gtk_paned_set_shrink_end_child(panes, FALSE);
+  gtk_paned_set_position(panes, 380);
+  GtkPaned *split = GTK_PANED(gtk_paned_new(GTK_ORIENTATION_HORIZONTAL));
+  gtk_paned_set_start_child(split, GTK_WIDGET(panes));
+  gtk_paned_set_end_child(split, band_decode_pane_new(app, cw_stations));
+  gtk_paned_set_shrink_start_child(split, FALSE);
+  gtk_paned_set_shrink_end_child(split, FALSE);
+  gtk_paned_set_position(split, 620);
+  g_object_unref(cw_stations);
 
   app->status = GTK_LABEL(gtk_label_new("not connected"));
   gtk_label_set_xalign(app->status, 0.0);
@@ -2773,20 +3275,21 @@ static void on_activate(GtkApplication *gtk_app, gpointer user_data) {
 
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_box_append(GTK_BOX(box), header);
-  /* A hairline under the header, the same faint line that separates the
-   * decode pane below (Richard, 2026-09-05 — the waterfall met the header
-   * with no edge). Shown ONLY while the waterfall shows, hidden for the
-   * pane-only layout (his second remark). */
+  /* The waterfall needs a visible edge where it meets the header. */
   app->head_sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_box_append(GTK_BOX(box), app->head_sep);
   app->wf = SKIM_WF_VIEW(skim_wf_view_new());
   skim_wf_view_set_palette(app->wf, app->palette);
   skim_wf_view_set_click_cb(app->wf, on_wf_call_clicked, app);
-  gtk_box_append(GTK_BOX(box), GTK_WIDGET(app->wf));
-  app->pane_sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
-  gtk_box_append(GTK_BOX(box), app->pane_sep);
-  gtk_box_append(GTK_BOX(box), GTK_WIDGET(app->tuned_label));
-  gtk_box_append(GTK_BOX(box), tuned_scroll);
+  GtkPaned *waterfall_split = GTK_PANED(gtk_paned_new(GTK_ORIENTATION_VERTICAL));
+  gtk_paned_set_start_child(waterfall_split, GTK_WIDGET(app->wf));
+  gtk_paned_set_end_child(waterfall_split, GTK_WIDGET(split));
+  gtk_paned_set_resize_end_child(waterfall_split, FALSE);
+  gtk_paned_set_shrink_start_child(waterfall_split, FALSE);
+  gtk_paned_set_shrink_end_child(waterfall_split, FALSE);
+  gtk_paned_set_wide_handle(waterfall_split, TRUE);
+  gtk_widget_set_vexpand(GTK_WIDGET(waterfall_split), TRUE);
+  gtk_box_append(GTK_BOX(box), GTK_WIDGET(waterfall_split));
   gtk_box_append(GTK_BOX(box), GTK_WIDGET(app->status));
   view_apply(app);
 
@@ -2824,7 +3327,9 @@ int main(int argc, char **argv) {
    * it exactly or the window shows a generic icon. Same snake_case form as
    * sdr-for-linux and log-for-linux. */
   AdwApplication *app =
-      adw_application_new("cz.ok1br.skimmer_for_linux", G_APPLICATION_DEFAULT_FLAGS);
+      adw_application_new("cz.ok1br.skimmer_for_linux",
+                          skim_tci_receiver_override() < 0 ? G_APPLICATION_DEFAULT_FLAGS
+                                                           : G_APPLICATION_NON_UNIQUE);
   g_application_add_main_option(G_APPLICATION(app), "version", 'v',
                                 G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE,
                                 "Print the version and exit", NULL);

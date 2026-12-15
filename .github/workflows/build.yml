@@ -75,7 +75,7 @@ jobs:
             adwaita-icon-theme file wget
       - name: Build (release, prefix /usr)
         run: |
-          meson setup build --buildtype=release --prefix=/usr
+          meson setup build --buildtype=release --prefix=/usr -Dqt_frontend=disabled
           meson compile -C build
           DESTDIR=$PWD/AppDir meson install -C build
           # Separate CLEAN staging for the deb/rpm payload — linuxdeploy
@@ -154,7 +154,7 @@ jobs:
             dnf install -y -q meson ninja-build gcc pkgconf-pkg-config \
               gtk4-devel libadwaita-devel glib2-devel libwebsockets-devel \
               fftw-devel libcurl-devel desktop-file-utils gtk-update-icon-cache
-            meson setup build-rpm --buildtype=release --prefix=/usr
+            meson setup build-rpm --buildtype=release --prefix=/usr -Dqt_frontend=disabled
             meson compile -C build-rpm
             DESTDIR=/src/build-pkg/staging meson install -C build-rpm
             nfpm package -f packaging/nfpm.yaml -p rpm -t dist/'

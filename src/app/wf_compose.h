@@ -24,6 +24,8 @@
 
 #include <glib.h>
 
+G_BEGIN_DECLS
+
 #define SKIM_WF_HISTORY_ROWS  2048   /* 21.8 s at 93.75 rows/s; 16 MB at 192 k  */
 #define SKIM_WF_ROWS_PER_PX   2      /* time pooling: 21.3 ms per pixel column   */
 #define SKIM_WF_SPAN_DB       40.0   /* noise floor → top of the palette          */
@@ -176,5 +178,7 @@ void skim_wf_age_text(char *out, gsize n, gint64 last_heard_us, gint64 now_us);
 void skim_wf_tooltip_text(char *out, gsize n, const char *call, double hz,
                           const char *mode, double speed, double snr_db,
                           guint reports, gint64 last_heard_us, gint64 now_us);
+
+G_END_DECLS
 
 #endif /* SKIM_WF_COMPOSE_H */

@@ -37,6 +37,7 @@ typedef struct _SkimTciClient SkimTciClient;
 
 #define SKIM_TCI_DEFAULT_PORT 40001
 #define SKIM_TCI_DEFAULT_TCP  "ws://127.0.0.1:40001"
+#define SKIM_TCI_RECEIVER_COUNT 4
 /* sockaddr_un.sun_path on Linux — a longer path cannot be dialled. */
 #define SKIM_TCI_SOCK_PATH_MAX 108
 
@@ -71,10 +72,10 @@ typedef void (*SkimTciIqCb)(const float *iq, guint nframes,
                             double sample_rate, double center_hz,
                             guint gap_frames, gpointer user_data);
 
-/* Tuned frequency changed (vfo:0,0,<hz> — rx 0 channel A). LWS thread. */
+/* Tuned frequency changed on channel A of the selected receiver. LWS thread. */
 typedef void (*SkimTciVfoCb)(double vfo_hz, gpointer user_data);
 
-/* The radio keyed/unkeyed (trx:0 OR tune:0 — sdr-for-linux ≥ cc470af reports
+/* The selected receiver keyed/unkeyed (trx OR tune — sdr-for-linux ≥ cc470af reports
  * the REAL keyed state, CW/RTTY text keying included). tx = combined
  * trx||tune. Fires on change only. LWS thread. TX hold. */
 typedef void (*SkimTciTxCb)(gboolean tx, gpointer user_data);
@@ -94,15 +95,23 @@ SkimTciClient *skim_tci_client_new_order(const char *const *servers);
 
 void           skim_tci_client_free(SkimTciClient *c);
 
+/* Set the receiver before starting. The default is receiver 0. */
+void skim_tci_client_set_receiver(SkimTciClient *c, guint receiver);
+/* An explicit SKIM_TCI_RECEIVER instance override, or -1 when absent/invalid. */
+int skim_tci_receiver_override(void);
+
 void     skim_tci_client_set_iq_cb(SkimTciClient *c, SkimTciIqCb cb, gpointer user_data);
 void     skim_tci_client_set_vfo_cb(SkimTciClient *c, SkimTciVfoCb cb, gpointer user_data);
 void     skim_tci_client_set_tx_cb(SkimTciClient *c, SkimTciTxCb cb, gpointer user_data);
 void     skim_tci_client_set_closed_cb(SkimTciClient *c, SkimTciClosedCb cb, gpointer user_data);
 
-/* Connect, handshake (wait for ready;), request iq_samplerate + iq_start:0.
+/* Whether the client accepts an IQ rate request in Hz (0 keeps server rate). */
+gboolean skim_tci_iq_rate_supported(guint rate);
+
+/* Connect, handshake (wait for ready;), then request the IQ rate and receiver.
  * The candidates are dialled in order and the first one that answers ready;
  * wins — a socket nobody serves fails inside connect(), so the default
- * order costs a radio on TCP nothing. iq_samplerate ∈ {48000, 96000,
+ * order costs a radio on TCP nothing. iq_samplerate ∈ {24000, 48000, 96000,
  * 192000, 384000}, or 0 = keep the rate the server announced in its init
  * block (it is device-global radio state). Blocks up to a few seconds per
  * candidate for the handshake. M1. */
@@ -115,8 +124,8 @@ void     skim_tci_client_stop(SkimTciClient *c);
 const char *skim_tci_client_endpoint(SkimTciClient *c);
 
 /* Handshake/broadcast state (valid after start; dds retunes update live). */
-double      skim_tci_client_center_hz(SkimTciClient *c);  /* dds:0,<hz>        */
-double      skim_tci_client_vfo_hz(SkimTciClient *c);     /* vfo:0,0,<hz>      */
+double      skim_tci_client_center_hz(SkimTciClient *c);  /* dds:<rx>,<hz>    */
+double      skim_tci_client_vfo_hz(SkimTciClient *c);     /* vfo:<rx>,0,<hz>  */
 guint       skim_tci_client_iq_rate(SkimTciClient *c);    /* echoed/announced  */
 const char *skim_tci_client_device(SkimTciClient *c);    /* device:<name>     */
 const char *skim_tci_client_protocol(SkimTciClient *c);  /* protocol:<n>,<v>  */

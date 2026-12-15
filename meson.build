@@ -2,7 +2,8 @@ project('skimmer-for-linux', 'c',
   version : '0.5.0',
   license : 'GPL-3.0-or-later',
   default_options : [
-    'c_std=c11',
+    'c_std=c23',
+    'cpp_std=c++20',
     'warning_level=2',
     'buildtype=debugoptimized',
   ],
@@ -13,16 +14,19 @@ add_project_arguments('-DSKIMMER_VERSION="@0@"'.format(meson.project_version()),
                       language : 'c')
 
 # --- Dependencies -----------------------------------------------------------
-# The engine is GLib-only (headless). The app adds GTK4/libadwaita. As milestones
-# land, their deps are added here: M1 → libwebsockets (TCI client), M2 → fftw3f
-# (+ vendored WDSP resampler). They are declared now because they are already on
-# the system (sdr-for-linux uses them) and the engine will reach for them soon.
+# The headless engine uses GLib. The desktop front ends share that engine.
 cc        = meson.get_compiler('c')
 gnome     = import('gnome')  # used in data/ for post-install icon/desktop DB refresh
 glib_dep  = dependency('glib-2.0')            # headless engine
 gio_dep   = dependency('gio-2.0')             # M6: RBN telnet server sockets
-gtk_dep   = dependency('gtk4')                # app front-end
-adw_dep   = dependency('libadwaita-1')        # app control surface
+gtk_dep   = dependency('gtk4')
+adw_dep   = dependency('libadwaita-1')
+qt_frontend = get_option('qt_frontend')
+have_qt = false
+if not qt_frontend.disabled() and add_languages('cpp', native : false, required : qt_frontend)
+  qt_dep = dependency('qt6', modules : ['Widgets', 'Network'], required : qt_frontend)
+  have_qt = qt_dep.found()
+endif
 m_dep     = cc.find_library('m', required : false)
 lws_dep   = dependency('libwebsockets')       # M1: TCI client transport
 fftw3f_dep  = dependency('fftw3f')            # M2: channelizer FFT (float)
@@ -120,7 +124,7 @@ executable('skimmer-replay',
   link_with : engine_lib,
 )
 
-# M2: WDSP subset smoke — headers compile against our c11, fir_bandpass +
+# M2: WDSP subset smoke — its headers compile and fir_bandpass +
 # create_resample link and behave (the sdrfl-wdsp-smoke counterpart).
 skimmer_wdsp_smoke = executable('skimmer-wdsp-smoke',
   ['src/wdsp_smoke.c'],
@@ -290,5 +294,17 @@ executable('skimmer-for-linux',
   c_args : ['-DSKIMMER_DATADIR="@0@"'.format(
     get_option('prefix') / get_option('datadir') / 'skimmer-for-linux')],
 )
+
+if have_qt
+  executable('skimmer-for-linux-qt6',
+    ['src/app/qt_main.cpp', 'src/app/wf_compose.c', 'src/app/qt_waterfall.cpp',
+     'src/app/scp_update.c'],
+    include_directories : engine_inc,
+    dependencies : engine_deps + [qt_dep, curl_dep],
+    link_with : engine_lib,
+    install : true,
+    cpp_args : ['-DQT_NO_KEYWORDS', '-DSKIMMER_VERSION="@0@"'.format(meson.project_version())],
+  )
+endif
 
 subdir('data')   # .desktop + icon + AppStream metainfo (install only)

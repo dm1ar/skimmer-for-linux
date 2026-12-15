@@ -19,7 +19,7 @@
 #include "spot_out.h"
 #include "wf_compose.h"
 
-#define SCALE_W        46     /* kHz scale strip                            */
+#define SCALE_W       108     /* kHz scale strip                            */
 #define COLUMN_W      180     /* callsign column                            */
 #define COL_RAIL_X      9     /* the column's vertical rail (dots ride it)  */
 #define COL_TEXT_X     26     /* label text starts here                     */
@@ -102,11 +102,14 @@ static void view_commit_row(SkimWfView *v, const guint8 *row, guint nbins,
   const double lo = skim_wf_history_lo_hz(v->hist);
   const double hi = skim_wf_history_hi_hz(v->hist);
   if (fresh || !v->have_centre) {
-    /* First row (or a rate change emptied the history): start on the VFO
-     * if we know it, else on the band centre. */
-    v->centre_hz   = v->vfo_hz > 0 ? v->vfo_hz : center_hz;
+    /* Centre wide views on the IQ passband, even when the VFO
+     * is offset. Later wheel zooms remain under user control. */
+    const gboolean full_band = (hi - lo) >= 95999.0;
+    if (full_band) { v->span_hz = hi - lo; }
+    v->centre_hz = (full_band || v->vfo_hz <= 0) ? center_hz : v->vfo_hz;
     v->have_centre = TRUE;
     clamp_window(v);
+    g_message("waterfall: span %.0f Hz, IQ width %.0f Hz", v->span_hz, hi - lo);
     v->need_full = TRUE;
   } else if (fabs(center_hz - old_c) > 0.5) {
     /* The band moved under a standing window (sdr-for-linux has no CTUN —
@@ -266,7 +269,27 @@ void skim_wf_view_set_vfo(SkimWfView *v, double hz) {
   gtk_widget_queue_draw(GTK_WIDGET(v));
 }
 
+double skim_wf_view_center(SkimWfView *v) { return v->centre_hz; }
+
+void skim_wf_view_center_on(SkimWfView *v, double hz) {
+  if (!v->have_centre || hz <= 0 || hz == v->centre_hz) { return; }
+  v->centre_hz = hz;
+  clamp_window(v);
+  v->need_full = v->tex_stale = TRUE;
+  gtk_widget_queue_draw(GTK_WIDGET(v));
+}
+
+void skim_wf_view_fit(SkimWfView *v) {
+  if (!skim_wf_history_rows(v->hist)) { return; }
+  v->centre_hz = skim_wf_history_center_hz(v->hist);
+  skim_wf_view_set_span(v, skim_wf_history_hi_hz(v->hist) - skim_wf_history_lo_hz(v->hist));
+}
+
 void skim_wf_view_set_span(SkimWfView *v, double span_hz) {
+  if (skim_wf_history_rows(v->hist) &&
+      span_hz >= skim_wf_history_hi_hz(v->hist) - skim_wf_history_lo_hz(v->hist)) {
+    v->centre_hz = skim_wf_history_center_hz(v->hist);
+  }
   v->span_hz = span_hz;
   clamp_window(v);
   v->need_full = TRUE;
@@ -362,6 +385,7 @@ static gboolean on_scroll(GtkEventControllerScroll *ctl, double dx, double dy,
   SkimWfView *v = user;
   const GdkModifierType st = gtk_event_controller_get_current_event_state(
       GTK_EVENT_CONTROLLER(ctl));
+  if (!skim_wf_history_rows(v->hist)) { return TRUE; }
   if (st & GDK_CONTROL_MASK) {
     /* About the pointer: the signal under it keeps its pixel. The span is
      * clamped FIRST — the centre must be worked out for the span that will
@@ -371,6 +395,10 @@ static gboolean on_scroll(GtkEventControllerScroll *ctl, double dx, double dy,
     const int h = gtk_widget_get_height(GTK_WIDGET(v));
     v->span_hz *= pow(1.25, dy);               /* wheel down = zoom out      */
     clamp_window(v);
+    if (dy > 0 && v->span_hz >= skim_wf_history_hi_hz(v->hist) - skim_wf_history_lo_hz(v->hist)) {
+      skim_wf_view_fit(v);
+      return TRUE;
+    }
     if (h > 0 && v->ptr_y >= 0.0) {
       v->centre_hz = skim_wf_zoom_centre(&win, h, v->ptr_y, v->span_hz);
     }
@@ -446,8 +474,9 @@ static void on_leave(GtkEventControllerMotion *m, gpointer user) {
 /* --- click a callsign ------------------------------------------------------------- */
 
 static void on_press(GtkGestureClick *g, gint n_press, double x, double y, gpointer user) {
-  (void)g; (void)n_press;
+  (void)g;
   SkimWfView *v = user;
+  if (n_press == 2 && !in_column(v, x)) { skim_wf_view_fit(v); }
   v->press_x = x;
   v->press_y = y;
 }
@@ -529,14 +558,8 @@ static void draw_scale(SkimWfView *v, cairo_t *cr, int x, int h, const GdkRGBA *
     cairo_move_to(cr, x, y);
     cairo_line_to(cr, x + (major ? 8 : 5), y);
     cairo_stroke(cr);
-    char txt[16];
-    if (step >= 1000.0) {
-      g_snprintf(txt, sizeof(txt), "%03d", (int)lrint(f / 1000.0) % 1000);
-    } else {
-      const double khz = f / 1000.0;
-      g_snprintf(txt, sizeof(txt), "%03d.%d", (int)floor(khz) % 1000,
-                 (int)lrint((khz - floor(khz)) * 10.0) % 10);
-    }
+    char txt[32];
+    g_snprintf(txt, sizeof(txt), "%.*f kHz", step >= 1000.0 ? 0 : 1, f / 1000.0);
     pango_layout_set_text(lay, txt, -1);
     int tw, th;
     pango_layout_get_pixel_size(lay, &tw, &th);
@@ -785,4 +808,17 @@ static void skim_wf_view_init(SkimWfView *v) {
 
 GtkWidget *skim_wf_view_new(void) {
   return g_object_new(SKIM_TYPE_WF_VIEW, NULL);
+}
+
+void skim_wf_view_reset(SkimWfView *v) {
+  skim_wf_history_clear(v->hist);
+  skim_wf_delay_free(v->delay);
+  v->delay = skim_wf_delay_new(label_lag_rows());
+  v->have_centre = FALSE;
+  v->pending_rows = 0;
+  v->need_full = v->tex_stale = TRUE;
+  g_clear_object(&v->tex);
+  skim_wf_view_set_vfo(v, 0);
+  skim_wf_view_set_stations(v, NULL, 0);
+  gtk_widget_queue_draw(GTK_WIDGET(v));
 }

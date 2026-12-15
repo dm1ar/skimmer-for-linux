@@ -8,6 +8,7 @@ struct _SkimPaneLog {
   gssize   over_off;                   /* byte offset of the over region;
                                         * -1 = no over open                  */
   gsize    final_len;                  /* reader-final prefix of the region  */
+  gsize    hidden_prefix;              /* already cleared from the open over */
 };
 
 SkimPaneLog *skim_pane_log_new(void) {
@@ -58,7 +59,8 @@ static void over_replace(SkimPaneLog *pl, const SkimPaneOp *op) {
   pl->final_len = MIN(op->final_len, skim_pane_log_over_len(pl));
 }
 
-void skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op) {
+gsize skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op) {
+  gsize hidden = 0;
   switch (op->kind) {
   case SKIM_PANE_OP_APPEND:
     skim_pane_log_append(pl, op->text);
@@ -68,19 +70,38 @@ void skim_pane_log_apply(SkimPaneLog *pl, const SkimPaneOp *op) {
     const gsize erase = MIN((gsize)op->erase, pl->text->len);
     g_string_truncate(pl->text, pl->text->len - erase);
     pl->over_off = (gssize)pl->text->len;
+    pl->hidden_prefix = 0;
     if (op->text) { g_string_append(pl->text, op->text); }
     pl->final_len = MIN(op->final_len, skim_pane_log_over_len(pl));
     break;
   }
   case SKIM_PANE_OP_SET:
-    over_replace(pl, op);
-    break;
-  case SKIM_PANE_OP_CLOSE:
-    over_replace(pl, op);
-    pl->over_off  = -1;
-    pl->final_len = 0;
+  case SKIM_PANE_OP_CLOSE: {
+    SkimPaneOp visible = *op;
+    if (visible.text && pl->hidden_prefix) {
+      hidden = MIN(pl->hidden_prefix, strlen(visible.text));
+      visible.text += hidden;
+      visible.final_len -= MIN((gsize)visible.final_len, hidden);
+    }
+    over_replace(pl, &visible);
+    if (op->kind == SKIM_PANE_OP_CLOSE) {
+      pl->over_off = -1;
+      pl->final_len = 0;
+      pl->hidden_prefix = 0;
+    }
     break;
   }
+  }
+  return hidden;
+}
+
+void skim_pane_log_clear(SkimPaneLog *pl) {
+  if (pl->over_off >= 0) {
+    pl->hidden_prefix += skim_pane_log_over_len(pl);
+    pl->over_off = 0;
+  }
+  g_string_truncate(pl->text, 0);
+  pl->final_len = 0;
 }
 
 gsize skim_pane_mirror_take(const SkimPaneOp *op, gsize shown, gsize region,

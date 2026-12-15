@@ -54,6 +54,7 @@ typedef struct {
 } SkimWfStation;
 
 void skim_wf_view_set_stations(SkimWfView *v, const SkimWfStation *st, guint n);
+void skim_wf_view_reset(SkimWfView *v);
 
 /* A click on a callsign label — the panadapter-spot gesture. Fires with the
  * station's tracked frequency (its exact carrier, not the pixel's Hz). */
@@ -65,6 +66,9 @@ void skim_wf_view_set_click_cb(SkimWfView *v, SkimWfViewClickCb cb, gpointer use
 void skim_wf_view_set_palette(SkimWfView *v, int idx);
 
 /* Visible window: centre and span in Hz (clamped to the band). */
+double skim_wf_view_center(SkimWfView *v);
+void   skim_wf_view_center_on(SkimWfView *v, double hz);
+void   skim_wf_view_fit(SkimWfView *v);
 void   skim_wf_view_set_span(SkimWfView *v, double span_hz);
 double skim_wf_view_span(const SkimWfView *v);
 

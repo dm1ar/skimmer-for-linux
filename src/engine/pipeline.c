@@ -1670,6 +1670,11 @@ gboolean skim_pipeline_start(SkimPipeline *p, GError **error) {
                 "pipeline already running");
     return FALSE;
   }
+  if (p->cfg.receiver >= SKIM_TCI_RECEIVER_COUNT) {
+    g_set_error(error, g_quark_from_static_string("skim-pipeline"), 2,
+                "invalid TCI receiver %u", p->cfg.receiver);
+    return FALSE;
+  }
   g_atomic_int_set(&p->tx_now, 0);   /* fresh session — no hold carried over */
   p->gap_pending = 0;                /* nor a gap: the client re-anchors too */
   p->drop_log_us = 0;
@@ -1677,6 +1682,7 @@ gboolean skim_pipeline_start(SkimPipeline *p, GError **error) {
   p->hold_capped = FALSE;
   p->grace_frames = 0;
   p->tci = skim_tci_client_new(p->cfg.server);
+  skim_tci_client_set_receiver(p->tci, p->cfg.receiver);
   skim_tci_client_set_iq_cb(p->tci, iq_cb, p);
   skim_tci_client_set_vfo_cb(p->tci, vfo_fwd_cb, p);
   skim_tci_client_set_tx_cb(p->tci, tx_fwd_cb, p);
@@ -1707,8 +1713,8 @@ gboolean skim_pipeline_start(SkimPipeline *p, GError **error) {
   p->thread = g_thread_new("skim-engine", engine_thread, p);
   if (p->state_cb) {
     char detail[160];
-    g_snprintf(detail, sizeof(detail), "%s — dds %.0f Hz",
-               skim_tci_client_device(p->tci),
+    g_snprintf(detail, sizeof(detail), "%s — RX %u · dds %.0f Hz",
+               skim_tci_client_device(p->tci), p->cfg.receiver,
                skim_tci_client_center_hz(p->tci));
     p->state_cb(TRUE, detail, p->state_user);
   }

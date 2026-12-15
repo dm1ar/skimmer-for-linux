@@ -15,6 +15,15 @@ configure_file(
   install_dir   : get_option('datadir') / 'applications',
 )
 
+if have_qt
+  configure_file(
+    input         : 'cz.ok1br.skimmer_for_linux_qt6.desktop.in',
+    output        : 'cz.ok1br.skimmer_for_linux_qt6.desktop',
+    configuration : desktop_conf,
+    install_dir   : get_option('datadir') / 'applications',
+  )
+endif
+
 install_data('cz.ok1br.skimmer_for_linux.svg',
   install_dir : get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps')
 install_data('cz.ok1br.skimmer_for_linux-symbolic.svg',

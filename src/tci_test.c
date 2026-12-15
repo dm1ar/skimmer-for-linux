@@ -108,6 +108,9 @@ static volatile gint s_text_frames;      /* complete text frames received from t
 static volatile gint s_marks_sent;       /* MARKER blocks queued so far (one per fixture) */
 static volatile gint s_rate_echo;        /* ≠0: echo THIS iq_samplerate instead of the request */
 static volatile gint s_ignore_start;     /* 1: never start IQ (a device that cannot)      */
+static volatile gint s_receiver;         /* last accepted IQ subscription                */
+static volatile gint s_aether;
+static volatile gint s_iq_starts;
 
 /* log capture — the diagnostics are g_message/g_warning lines; the gate
  * reads them back through a structured-log writer (default output kept) */
@@ -209,13 +212,23 @@ static void srv_exec(char *cmd) {
     else     { g_snprintf(echo, sizeof(echo), "%s;", cmd); }
     srv_queue_text(echo);
   } else if (g_str_has_prefix(cmd, "iq_start:")) {
+    const gint receiver = atoi(cmd + strlen("iq_start:"));
+    char echo[32];
+    g_atomic_int_inc(&s_iq_starts);
     if (!g_atomic_int_get(&s_ignore_start)) {
-      srv_queue_text("iq_start:0;");
+      g_snprintf(echo, sizeof(echo), "iq_start:%d;", receiver);
+      srv_queue_text(echo);
+      g_atomic_int_set(&s_receiver, receiver);
       g_atomic_int_set(&s_streaming, 1);
-    }                                          /* else: silence, like a device that cannot */
+    } else if (g_atomic_int_get(&s_aether)) {
+      g_snprintf(echo, sizeof(echo), "iq_stop:%d;", receiver);
+      srv_queue_text(echo);                    /* AetherSDR refuses while the radio is away */
+    }
   } else if (g_str_has_prefix(cmd, "iq_stop:")) {
+    char echo[32];
     g_atomic_int_set(&s_streaming, 0);
-    srv_queue_text("iq_stop:0;");
+    g_snprintf(echo, sizeof(echo), "%s;", cmd);
+    srv_queue_text(echo);
   } else if (g_str_has_prefix(cmd, "iq_stamp:")) {
     const gint served = g_atomic_int_get(&s_served);
     if (served >= 0) {
@@ -252,12 +265,13 @@ static int srv_cb(struct lws *wsi, enum lws_callback_reasons reason,
     Msg *left;
     while ((left = g_queue_pop_head(&s_out)) != NULL) { g_free(left->data); g_free(left); }
     g_mutex_unlock(&s_lock);
-    /* The whole init block batched into ONE text frame — the real server sends
-     * many small frames, SDC-era clients must cope with either. Ends with
-     * ready; then start; (the piHPSDR tail). */
-    srv_queue_text("protocol:ExpertSDR3,1.9;device:MockSDR;receive_only:true;"
-                   "trx_count:1;channels_count:2;vfo_limits:0,61440000;"
+    /* A device frame followed by a batched init block. Ends with ready;
+     * then start; (the piHPSDR tail). */
+    srv_queue_text(g_atomic_int_get(&s_aether) ? "device:AetherSDR;" : "device:MockSDR;");
+    srv_queue_text("protocol:ExpertSDR3,1.9;receive_only:true;"
+                   "trx_count:4;channels_count:2;vfo_limits:0,61440000;"
                    "if_limits:-24000,24000;modulations_list:am,lsb,usb,cw;"
+                   "dds:3,14030000;vfo:3,0,14030100;vfo:3,1,14031000;"
                    "dds:0,7020000;if:0,0,0;vfo:0,0,7020000;modulation:0,cw;"
                    "rx_enable:0,true;iq_samplerate:48000;ready;start;");
     lws_callback_on_writable(wsi);
@@ -338,7 +352,11 @@ static gpointer server_thread(gpointer data) {
       g_mutex_lock(&s_lock);
       guint depth = g_queue_get_length(&s_out);
       g_mutex_unlock(&s_lock);
-      if (depth < 4) { srv_queue_iq_block(); }
+      if (depth < 4) {
+        const gint receiver = g_atomic_int_get(&s_receiver);
+        if (receiver != 0) { srv_queue_block(0, 96000, 0, 0, 0, 0, 0); }
+        srv_queue_block((guint32)receiver, RATE, 0, 0, 0, 0, 0);
+      }
     }
     g_mutex_lock(&s_lock);
     gboolean pending = !g_queue_is_empty(&s_out) && s_wsi;
@@ -390,6 +408,7 @@ static void mock_reset(void) {
   s_spot[0] = '\0';
   g_mutex_unlock(&s_lock);
   g_atomic_int_set(&s_text_frames, 0);
+  g_atomic_int_set(&s_iq_starts, 0);
   g_atomic_int_set(&s_push_dds, 0);
   g_atomic_int_set(&s_stamp_req, 0);
   g_mutex_lock(&s_lock);
@@ -480,6 +499,8 @@ static int cond_iq_sub(void)  { return srv_rx_contains("iq_samplerate:48000;") &
 static int cond_blocks(void)  { return g_atomic_int_get(&c_blocks) >= 4 &&
                                        g_atomic_int_get(&c_have_block); }
 static int cond_stop(void)    { return srv_rx_contains("iq_stop:0;"); }
+static int cond_stop_rx3(void) { return srv_rx_contains("iq_stop:3;"); }
+static int cond_tune_rx3(void) { return srv_rx_contains("vfo:3,0,14030200;"); }
 static int cond_spot(void) {
   g_mutex_lock(&s_lock);
   int hit = s_spot[0] != 0;
@@ -498,6 +519,9 @@ static int cond_diag(void) {
 }
 static int cond_stamp_asked(void) { return srv_rx_contains("iq_stamp:2;"); }
 static int cond_layout_echoed(void) { return skim_tci_client_stamp_layout(g_client) >= 0; }
+static int c_restart_baseline;
+static int cond_iq_restarted(void) { return g_atomic_int_get(&s_iq_starts) >= 3; }
+static int cond_iq_continues(void) { return g_atomic_int_get(&c_blocks) > c_restart_baseline; }
 
 /* Queue fixture `req` on the mock and wait until EVERY marker the mock has
  * queued so far (this fixture's included — earlier stamp fixtures leave
@@ -794,7 +818,7 @@ int main(void) {
    * tester's log has to carry. */
   g_atomic_int_set(&s_rate_echo, 96000);
   g_atomic_int_set(&s_ignore_start, 1);
-  capture_reset();
+  mock_reset();
   c = g_client = skim_tci_client_new(s_tcp_addr);
   skim_tci_client_set_iq_cb(c, iq_cb, NULL);
   check("diag session: start() completes (the init block still ends in ready;)",
@@ -809,10 +833,46 @@ int main(void) {
     g_mutex_unlock(&l_lock);
   }
   check("diag session: no IQ callback at all", g_atomic_int_get(&c_blocks) == 0);
+  check("diag session: other servers get only one IQ start", g_atomic_int_get(&s_iq_starts) == 1);
   skim_tci_client_stop(c);
   skim_tci_client_free(c);
   g_atomic_int_set(&s_rate_echo, 0);
   g_atomic_int_set(&s_ignore_start, 0);
+
+  /* AetherSDR can keep TCI open while the radio is missing, both at
+   * startup and after a working IQ subscription. */
+  mock_reset();
+  g_atomic_int_set(&s_aether, 1);
+  g_atomic_int_set(&s_ignore_start, 1);
+  c = g_client = skim_tci_client_new(s_tcp_addr);
+  skim_tci_client_set_receiver(c, 3);
+  skim_tci_client_set_iq_cb(c, iq_cb, NULL);
+  const gboolean aether_started = skim_tci_client_start(c, 24000, &err);
+  check("AetherSDR: handshake succeeds before IQ is available", aether_started);
+  g_clear_error(&err);
+  if (aether_started) {
+    check("AetherSDR: the initial IQ request was sent", wait_ms(cond_stamp_asked, 1000));
+    check("AetherSDR: the client requests 24 kHz", srv_rx_contains("iq_samplerate:24000;"));
+    check("RX 3: subscription addresses the selected receiver", srv_rx_contains("iq_start:3;") &&
+          !srv_rx_contains("iq_start:0;"));
+    check("RX 3: DDS and channel A tune state ignore other receivers and channel B",
+          skim_tci_client_center_hz(c) == 14030000.0 && skim_tci_client_vfo_hz(c) == 14030100.0);
+    g_atomic_int_set(&s_ignore_start, 0);
+    check("AetherSDR: a new IQ request recovers from a refused start", wait_ms(cond_blocks, 5000));
+    check("RX 3: IQ from receiver 0 is discarded", g_atomic_int_get(&c_rx1_blocks) == 0);
+    g_atomic_int_set(&s_streaming, 0);
+    check("AetherSDR: a stalled stream prompts another IQ request", wait_ms(cond_iq_restarted, 6000));
+    c_restart_baseline = g_atomic_int_get(&c_blocks);
+    check("AetherSDR: IQ resumes on the same connection after a stall",
+          wait_ms(cond_iq_continues, 1000) && skim_tci_client_endpoint(c) != NULL &&
+          g_atomic_int_get(&s_text_frames) == 5);
+    skim_tci_client_tune(c, 14030200.0);
+    check("RX 3: a tune command addresses channel A", wait_ms(cond_tune_rx3, 1000));
+    skim_tci_client_stop(c);
+    check("RX 3: stop unsubscribes the selected receiver", wait_ms(cond_stop_rx3, 1000));
+  }
+  skim_tci_client_free(c);
+  g_atomic_int_set(&s_aether, 0);
 
   /* --- transports (gh#39) --- */
   printf("\n--- server address parser ---\n");
